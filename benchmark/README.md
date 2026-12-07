@@ -13,9 +13,10 @@ model it does.
 
 `scenarios.json` holds 200 rounds, dealt by the game's own dice code from a
 fixed seed (20 simulated games of 10 rounds). For each round a candidate gets
-exactly what a bot gets in a game: the same prompt, one call for five candidate
-words, the server re-ranking them to keep the best legal one, and one retry
-with the rejected words fed back.
+exactly what a bot gets in a game: the same prompt and modifier, one call for
+five candidate words, the server re-ranking them to keep the best legal one,
+and retries with the rejected words fed back, up to the game's limit of LLM
+calls per round (`BOT_MAX_ATTEMPTS`, currently 4).
 
 - **Score**: the share of the round's best possible score that the bot's word
   was worth, averaged over all rounds. 100% means it always found the best word.
@@ -24,12 +25,18 @@ with the rejected words fed back.
 - **95% CI**: the uncertainty on that average. With 200 rounds it is about ±1.5
   points for weak models and ±1 for strong ones, small next to the gaps between
   levels.
-- **Found a word**: rounds where the LLM came up with at least one legal word.
-  A level should be close to 100%, or it leans on the fallback.
-- **Turn p50 / p90**: wall time for a whole bot turn, retry included. This is
+- **Found a word**: rounds where the LLM came up with a legal word within the
+  call limit. Levels should be at 100%: anything less is a round the fallback
+  plays instead of the model.
+- **Tries**: the call limit the candidate was run with. Runs can use a higher
+  limit (`--attempts`) to see how many calls a model needs; the report still
+  scores them at the game's limit.
+- **Turn p50 / p90**: wall time for a whole bot turn, retries included. This is
   how long players wait on the bot. It depends on OpenRouter's providers that
   day, so treat it as a rough guide.
-- **$ per turn**: OpenRouter's reported cost.
+- **$ per turn / $ per game**: OpenRouter's reported cost of one bot turn, and
+  of one bot over a 10-round game. RESULTS.md also estimates what a whole game
+  costs, images and flavour text included.
 
 Each round is played once per candidate, so a single round is noisy (one
 model's share swings by ±15-20 points from round to round); the average over
@@ -37,13 +44,15 @@ model's share swings by ±15-20 points from round to round); the average over
 
 ## Running it
 
-Needs `OPENROUTER_API_KEY`. A full run of the 12 default candidates costs about
-$1 and takes about 10 minutes.
+Needs `OPENROUTER_API_KEY`. A full run of the default candidates costs about
+$1 and takes about 10 minutes; the cheap models cost about a cent each.
 
 ```bash
 node benchmark/run.js                                # all candidates, all 200 rounds
 node benchmark/run.js --only "glm-5.4 low" --rounds 20   # quick look at one candidate
+node benchmark/run.js --only "llama-3.1-8b" --attempts 6 # how many calls does it need?
 node benchmark/report.js                             # Markdown table of the newest results file
+node benchmark/report.js results/a.jsonl results/b.jsonl # several runs; later files win
 ```
 
 Candidates live in `candidates.json` (`label`, `model`, `reasoning`, `maxTokens`).
@@ -72,6 +81,8 @@ after are not comparable.
   tell them apart over a game. Scores bunch up below 100% at the top, so the
   last step can be a little smaller as long as it is clearly measurable.
 - Prefer fast models: a turn over ~5s makes players wait at the end of a round.
-- Prefer models that almost always find a legal word (95%+).
-- Cost per turn barely matters at these prices, but between two similar
-  candidates take the cheaper one.
+- A level's model must find its own legal word in every round within the call
+  limit (100% "Found a word" over 200 rounds), so the fallback never plays for
+  it. Weaker models tend to miss more, which is what limits how weak Rookie can be.
+- Cost per game barely matters next to images (about $0.07 a game), but between
+  two similar candidates take the cheaper one.

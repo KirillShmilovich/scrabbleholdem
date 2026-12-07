@@ -5,6 +5,103 @@ which candidates became levels and why. Scores are only comparable between runs
 that used the same `scenarios.json`, bot prompt and scoring rules; see
 [README.md](README.md) for what the columns mean.
 
+## 2026-12-07 (second run): a reliable Rookie, and 4 tries per round
+
+The first calibration's Rookie (nemotron-3.5-lightning) came up with no legal
+word in 7 of 200 rounds, so in a game the fallback word would have played for
+it. The aim of this run: every level should find its own word every round.
+
+- Screened 25 cheap, fast models (20 never tried before) on the first 40 rounds
+  with up to 6 LLM calls per round ($0.06), to see how many retries each needs.
+- Ran the four Rookie finalists, plus Casual and Skilled again, on all 200
+  rounds with up to 6 calls ($0.05). Results: [`results/2026-12-07b.jsonl`](results/2026-12-07b.jsonl)
+
+Rounds where the model still had no legal word after k calls (200 rounds):
+
+| Candidate | k=1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| gpt-5.6-luna off | 0 | 0 | 0 | 0 | 0 | 0 |
+| particle-1 off | 2 | 1 | 1 | 0 | 0 | 0 |
+| nemotron-3-super off | 24 | 5 | 2 | 0 | 0 | 0 |
+| nemotron-3.5-lightning off | 15 | 5 | 2 | 1 | 1 | 1 |
+| llama-3.1-8b | 20 | 5 | 2 | 1 | 1 | 1 |
+| qwen3.5-9b off | 62 | 28 | 20 | 13 | 8 | 6 |
+
+The hands weak models miss are not unusually hard: each has everyday words
+available (YOKE, in the round nemotron-3.5-lightning missed both times).
+
+Changes:
+
+- **`BOT_MAX_ATTEMPTS` 2 → 4.** No reliable candidate improved past 4 calls,
+  and the levels that need retries answer in well under a second, so 4 calls
+  still take only a couple of seconds.
+- **Rookie → nemotron-3-super (off).** Needs a retry in 12% of rounds but
+  always finds a word within 4 calls. nemotron-3.5-lightning and llama-3.1-8b
+  are weaker but still miss a round even with 6 calls; qwen3.5-9b misses many.
+- **Casual → gemini-3.1-flash-lite (off).** The new Rookie scores within 2-3
+  points of the old Casual (gpt-5.6-luna off), too close to tell apart, so
+  Casual moved up. This also evens out the ladder: the old Casual → Skilled
+  step was 12 points.
+- Expert and Master are unchanged. They never needed more than 2 calls, so
+  their scores from the first run stand under the new limit.
+
+All five levels now found their own word in all 200 rounds (1,000 bot turns,
+no fallback). Steps between levels, round by round on the same rounds:
+
+| Step | Gain |
+|---|---|
+| Rookie → Casual | +7.8 ± 3.4 |
+| Casual → Skilled | +6.5 ± 3.0 |
+| Skilled → Expert | +6.4 ± 2.3 |
+| Expert → Master | +4.9 ± 1.7 |
+
+`node benchmark/report.js results/2026-12-07.jsonl results/2026-12-07b.jsonl`,
+scored at 4 calls ("Tries" is the limit a candidate was actually run with):
+
+| Level | Candidate | Model | Reasoning | Rounds | Tries | Score (95% CI) | Found a word | Turn p50 / p90 | $ per turn | $ per game |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 5 Master | gpt-6.2-sol low | `openai/gpt-6.2-sol` | effort low | 200 | 2 | **93.8%** ± 1.5 | 100.0% | 2.3s / 3.2s | $0.00164 | $0.0164 |
+|  | gpt-5.6-luna low | `openai/gpt-5.6-luna` | effort low | 200 | 2 | **91.8%** ± 1.4 | 100.0% | 5.8s / 11.9s | $0.00090 | $0.0090 |
+| 4 Expert | glm-5.4 low | `z-ai/glm-5.4` | effort low | 200 | 2 | **88.8%** ± 1.8 | 100.0% | 1.3s / 2.6s | $0.00156 | $0.0156 |
+|  | deepseek-v4-pro off | `deepseek/deepseek-v4-pro-0813` | off | 200 | 2 | **85.7%** ± 2.0 | 100.0% | 0.7s / 1.0s | $0.00031 | $0.0031 |
+|  | glm-5.3-flash low | `z-ai/glm-5.3-flash` | effort low | 200 | 2 | **84.7%** ± 2.3 | 99.0% | 2.0s / 4.5s | $0.00030 | $0.0030 |
+| 3 Skilled | particle-1 off | `particle-ai/particle-1` | off | 200 | 4 | **82.4%** ± 2.1 | 100.0% | 0.3s / 0.9s | $0.00003 | $0.0003 |
+|  | deepseek-v4.1-flash off | `deepseek/deepseek-v4.1-flash-1017` | off | 200 | 2 | **81.6%** ± 2.2 | 100.0% | 0.4s / 0.6s | $0.00015 | $0.0015 |
+| 2 Casual | gemini-3.1-flash-lite off | `google/gemini-3.1-flash-lite` | off | 200 | 2 | **75.9%** ± 2.5 | 100.0% | 0.5s / 0.7s | $0.00009 | $0.0009 |
+|  | mistral-small-2603 off | `mistralai/mistral-small-2603` | off | 200 | 2 | **74.0%** ± 2.8 | 99.0% | 0.6s / 1.3s | $0.00003 | $0.0003 |
+|  | gpt-5.6-luna off | `openai/gpt-5.6-luna` | off | 200 | 4 | **70.4%** ± 2.7 | 100.0% | 0.4s / 0.8s | $0.00007 | $0.0007 |
+|  | hy4-flash off | `tencent/hy4-flash` | off | 200 | 2 | **69.4%** ± 2.8 | 98.5% | 0.5s / 1.2s | $0.00003 | $0.0003 |
+| 1 Rookie | nemotron-3-super off | `nvidia/nemotron-3-super-120b-a12b` | off | 200 | 4 | **68.1%** ± 2.8 | 100.0% | 0.6s / 1.2s | $0.00004 | $0.0004 |
+|  | qwen3.5-9b off | `qwen/qwen3.5-9b` | off | 200 | 4 | **66.2%** ± 3.5 | 93.5% | 0.7s / 2.9s | $0.00008 | $0.0008 |
+|  | nemotron-3.5-lightning off | `nvidia/nemotron-3.5-lightning` | off | 200 | 4 | **65.1%** ± 2.7 | 99.5% | 0.3s / 0.9s | $0.00002 | $0.0002 |
+|  | llama-3.1-8b | `meta-llama/llama-3.1-8b-instruct` | off | 200 | 4 | **57.6%** ± 2.7 | 99.5% | 0.3s / 0.5s | $0.00002 | $0.0002 |
+
+The 40-round screen also ruled out, as Rookie: gemma-3-27b, gemma-4-26b,
+gpt-4o-mini and deepseek-v4-flash (never missed, but 73-78%, Casual strength);
+gemma-3-12b, gpt-4.1-nano, gemini-2.5-flash-lite and nova-lite (69-74%, too close
+to Casual); and nova-micro, mistral-small-3.2, nemotron-3-nano, glm-4.7-flash,
+qwen3.7-flash, phi-4, mistral-nemo, llama-4-scout, ministral-8b and
+ministral-14b, which still missed rounds after 6 calls or were too slow.
+
+### Cost per game
+
+What a 10-round game costs at these settings (OpenRouter prices on this date):
+
+| Per bot, 10 rounds | |
+|---|---|
+| Rookie | $0.0004 |
+| Casual | $0.0009 |
+| Skilled | $0.0003 |
+| Expert | $0.016 |
+| Master | $0.016 |
+
+The rest of the AI in a game does not depend on bots: per round, one image
+($0.007), its prompt and the fun fact (~$0.0007 together), and a definition per
+player (~$0.0002 each). For 10 rounds with 4 players that is about $0.085, of
+which images are $0.07. So a game with 2 humans and 2 bots costs about
+**$0.09-0.12**, depending on the bots' levels: two Rookies add under a tenth of
+a cent, two Masters about $0.03.
+
 ## 2026-12-07: first calibration, five levels
 
 Replaces the old Easy/Hard pair (both `openai/gpt-5.6-luna`, reasoning off and

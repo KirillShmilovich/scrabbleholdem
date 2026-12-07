@@ -103,22 +103,25 @@ const LLM_CONFIG = {
 // in /api/v1/models). Some models cannot turn reasoning off, and an effort level
 // the model does not list may be silently mapped to another.
 const BOT_LEVELS = [
-  { level: 1, name: 'Rookie', emoji: '🐣', model: 'nvidia/nemotron-3.5-lightning', reasoning: { enabled: false }, maxTokens: 600, score: 0.645 },
-  { level: 2, name: 'Casual', emoji: '🌱', model: 'openai/gpt-5.6-luna', reasoning: { enabled: false }, maxTokens: 600, score: 0.721 },
-  { level: 3, name: 'Skilled', emoji: '🎯', model: 'particle-ai/particle-1', reasoning: { enabled: false }, maxTokens: 600, score: 0.816 },
+  { level: 1, name: 'Rookie', emoji: '🐣', model: 'nvidia/nemotron-3-super-120b-a12b', reasoning: { enabled: false }, maxTokens: 600, score: 0.681 },
+  { level: 2, name: 'Casual', emoji: '🌱', model: 'google/gemini-3.1-flash-lite', reasoning: { enabled: false }, maxTokens: 600, score: 0.759 },
+  { level: 3, name: 'Skilled', emoji: '🎯', model: 'particle-ai/particle-1', reasoning: { enabled: false }, maxTokens: 600, score: 0.824 },
   { level: 4, name: 'Expert', emoji: '🔥', model: 'z-ai/glm-5.4', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.888 },
   { level: 5, name: 'Master', emoji: '👑', model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.938 },
 ];
 const DEFAULT_BOT_LEVEL = 3;
 // Clients from before levels existed send a difficulty name instead. The old
-// Easy bot is level 2's exact setting; the old Hard bot scored between 4 and 5.
+// Easy bot scored between levels 1 and 2, the old Hard bot between 4 and 5.
 const LEGACY_BOT_DIFFICULTY = { easy: 2, hard: 5 };
 
 // LLM calls a bot gets per round before the server plays the fallback word.
 // Each call asks for five candidate words and a retry is told which were
 // rejected and why. The round clock can cut attempts short (see
 // scheduleBotSubmission). The benchmark plays with this same limit.
-const BOT_MAX_ATTEMPTS = 2;
+// At 4, every level found its own word in all 200 benchmark rounds; weaker
+// models needed up to 4 calls on hard hands, and none improved past 4. The
+// levels that need retries answer in under a second, so 4 tries stay short.
+const BOT_MAX_ATTEMPTS = 4;
 
 function getBotLevel(botPlayer) {
   return BOT_LEVELS.find(l => l.level === botPlayer.botLevel)

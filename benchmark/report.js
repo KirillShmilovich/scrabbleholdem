@@ -1,19 +1,39 @@
 // Summarises benchmark results as a Markdown table, strongest candidate first.
 // Rows marked with a level are the settings BOT_LEVELS in server.js uses now.
 //
-// Usage: node benchmark/report.js [results.jsonl ...]   (default: newest file in results/)
+// Rounds are scored at the game's attempt limit (BOT_MAX_ATTEMPTS), or --attempts:
+// a round whose first legal word came on a later attempt counts as a miss, as it
+// would in a game. Rounds played under a lower limit than that can't be
+// re-scored upward; the Tries column shows the limit a candidate actually had.
+//
+// Usage: node benchmark/report.js [--attempts n] [results.jsonl ...]
+//   With no files, reads the newest file in results/. With several, a later
+//   file's row replaces an earlier one for the same candidate and scenario.
 const fs = require('fs');
 const path = require('path');
 
+const log = console.log;
+console.log = console.warn = () => {};
+const { BOT_LEVELS, BOT_MAX_ATTEMPTS } = require('../server.js');
+console.log = log;
+
+const argv = process.argv.slice(2);
+let limit = BOT_MAX_ATTEMPTS;
+const files = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--attempts') limit = Number(argv[++i]);
+  else files.push(argv[i]);
+}
 const resultsDir = path.join(__dirname, 'results');
-let files = process.argv.slice(2);
 if (!files.length) {
   const newest = fs.readdirSync(resultsDir).filter(f => f.endsWith('.jsonl')).sort().pop();
   if (!newest) { console.error('No results in benchmark/results/'); process.exit(1); }
-  files = [path.join(resultsDir, newest)];
+  files.push(path.join(resultsDir, newest));
 }
 
-// Latest row wins if a candidate played a scenario more than once.
+// Rounds in a default game, for the cost-per-game column.
+const ROUNDS_PER_GAME = 10;
+
 const rows = new Map();
 for (const f of files) {
   for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
@@ -24,12 +44,7 @@ for (const f of files) {
   }
 }
 
-const log = console.log;
-console.log = console.warn = () => {};
-const { BOT_LEVELS } = require('../server.js');
-console.log = log;
 const sameSettings = (a, b) => a.model === b.model && JSON.stringify(a.reasoning) === JSON.stringify(b.reasoning);
-
 const byCandidate = new Map();
 for (const r of rows.values()) {
   if (!byCandidate.has(r.candidate)) byCandidate.set(r.candidate, []);
@@ -39,25 +54,38 @@ for (const r of rows.values()) {
 const pct = (sorted, p) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
 const summary = [...byCandidate.entries()].map(([candidate, rs]) => {
   const n = rs.length;
-  const mean = rs.reduce((s, r) => s + r.share, 0) / n;
-  const sd = Math.sqrt(rs.reduce((s, r) => s + (r.share - mean) ** 2, 0) / Math.max(n - 1, 1));
-  const ms = rs.map(r => r.ms).sort((a, b) => a - b);
-  const level = BOT_LEVELS.find(l => sameSettings(l, rs[0]));
+  // Score each round as the game would at `limit` attempts. Rows from before
+  // runs recorded their limit were played with 2.
+  const counted = rs.map(r => {
+    const found = r.word && r.attempts <= limit;
+    // Calls past the limit would not have been made; scale their cost out.
+    const cost = r.attempts > limit ? r.cost * limit / r.attempts : r.cost;
+    return { share: found ? r.share : 0, found, cost, ms: r.ms };
+  });
+  const mean = counted.reduce((s, r) => s + r.share, 0) / n;
+  const sd = Math.sqrt(counted.reduce((s, r) => s + (r.share - mean) ** 2, 0) / Math.max(n - 1, 1));
+  const ms = counted.map(r => r.ms).sort((a, b) => a - b);
+  const costPerTurn = counted.reduce((s, r) => s + r.cost, 0) / n;
   return {
     candidate, model: rs[0].model, reasoning: rs[0].reasoning, n, mean,
     ci: 1.96 * sd / Math.sqrt(n),
-    found: rs.filter(r => r.word).length / n,
+    found: counted.filter(r => r.found).length / n,
+    tries: Math.min(limit, ...rs.map(r => r.maxAttempts || 2)),
     p50: pct(ms, 0.5) / 1000, p90: pct(ms, 0.9) / 1000,
-    cost: rs.reduce((s, r) => s + r.cost, 0) / n,
-    level,
+    costPerTurn,
+    costPerGame: costPerTurn * ROUNDS_PER_GAME,
+    level: BOT_LEVELS.find(l => sameSettings(l, rs[0])),
   };
 }).sort((a, b) => b.mean - a.mean);
 
 const reasoningText = r => (r?.enabled === false ? 'off' : r?.effort ? `effort ${r.effort}` : JSON.stringify(r));
 const out = [
-  '| Level | Candidate | Model | Reasoning | Rounds | Score (95% CI) | Found a word | Turn p50 / p90 | $ per turn |',
-  '|---|---|---|---|---|---|---|---|---|',
-  ...summary.map(s => `| ${s.level ? `${s.level.level} ${s.level.name}` : ''} | ${s.candidate} | \`${s.model}\` | ${reasoningText(s.reasoning)} | ${s.n} | ` +
-    `**${(s.mean * 100).toFixed(1)}%** ± ${(s.ci * 100).toFixed(1)} | ${(s.found * 100).toFixed(0)}% | ${s.p50.toFixed(1)}s / ${s.p90.toFixed(1)}s | $${s.cost.toFixed(5)} |`),
+  `Scored at up to ${limit} LLM calls per round. "$ per game" is one bot over a ${ROUNDS_PER_GAME}-round game.`,
+  '',
+  '| Level | Candidate | Model | Reasoning | Rounds | Tries | Score (95% CI) | Found a word | Turn p50 / p90 | $ per turn | $ per game |',
+  '|---|---|---|---|---|---|---|---|---|---|---|',
+  ...summary.map(s => `| ${s.level ? `${s.level.level} ${s.level.name}` : ''} | ${s.candidate} | \`${s.model}\` | ${reasoningText(s.reasoning)} | ${s.n} | ${s.tries} | ` +
+    `**${(s.mean * 100).toFixed(1)}%** ± ${(s.ci * 100).toFixed(1)} | ${(s.found * 100).toFixed(1)}% | ${s.p50.toFixed(1)}s / ${s.p90.toFixed(1)}s | ` +
+    `$${s.costPerTurn.toFixed(5)} | $${s.costPerGame.toFixed(4)} |`),
 ];
 log(out.join('\n'));

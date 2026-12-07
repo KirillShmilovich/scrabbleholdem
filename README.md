@@ -64,18 +64,19 @@ All LLM calls go through OpenRouter. Flavour text and image defaults live in
 
 Bots use a different model per difficulty level (`BOT_LEVELS` in `server.js`):
 
-| Level | Model | Reasoning | Benchmark score |
-|-------|-------|-----------|-----------------|
-| 1 Rookie 🐣 | `nvidia/nemotron-3.5-lightning` | off | 64.5% |
-| 2 Casual 🌱 | `openai/gpt-5.6-luna` | off | 72.1% |
-| 3 Skilled 🎯 | `particle-ai/particle-1` | off | 81.6% |
-| 4 Expert 🔥 | `z-ai/glm-5.4` | effort low | 88.8% |
-| 5 Master 👑 | `openai/gpt-6.2-sol` | effort low | 93.8% |
+| Level | Model | Reasoning | Benchmark score | Cost per 10-round game |
+|-------|-------|-----------|-----------------|------------------------|
+| 1 Rookie 🐣 | `nvidia/nemotron-3-super-120b-a12b` | off | 68.1% | $0.0004 |
+| 2 Casual 🌱 | `google/gemini-3.1-flash-lite` | off | 75.9% | $0.0009 |
+| 3 Skilled 🎯 | `particle-ai/particle-1` | off | 82.4% | $0.0003 |
+| 4 Expert 🔥 | `z-ai/glm-5.4` | effort low | 88.8% | $0.016 |
+| 5 Master 👑 | `openai/gpt-6.2-sol` | effort low | 93.8% | $0.016 |
 
 The score is the average share of each round's best possible score that the
 bot's word was worth, over the 200 fixed rounds of the bot benchmark
 ([benchmark/](benchmark/README.md)). Levels were picked from that benchmark to
-be evenly spread and fast (typical turns 0.3-2.3s); [benchmark/RESULTS.md](benchmark/RESULTS.md)
+be evenly spread, fast (typical turns 0.3-2.3s) and reliable: each found its
+own legal word in every one of the 200 rounds. [benchmark/RESULTS.md](benchmark/RESULTS.md)
 keeps the history of runs and why each level uses its model. Players see only
 the level names on a weakest-to-strongest scale.
 
@@ -92,14 +93,16 @@ to every player, so on slow mobile data Flux can arrive first.
 
 **Bot difficulty is the model, not the prompt.** Every level sends the identical
 prompt (`BOT_SYSTEM_PROMPT`). The bot asks for five ranked candidate words and
-the server picks the best legal one, working out the tile assignment itself. If
-the model returns nothing usable before the round clock runs out, the server
-plays a brute-forced fallback word scaled to that level's benchmark score, so
-**a bot never misses a round**.
+the server picks the best legal one, working out the tile assignment itself.
+If none is legal it asks again, telling the model what was rejected and why, up
+to 4 calls a round (`BOT_MAX_ATTEMPTS`). Only if that fails, or the round clock
+runs out, does the server play a brute-forced fallback word scaled to that
+level's benchmark score, so **a bot never misses a round**.
 
-Rough cost for a 10-round game with 3 humans and 2 bots: **~$0.08-0.11**
-depending on bot level (a Master bot turn costs ~$0.0016, a Rookie one
-~$0.00002); most of it is image generation.
+Rough cost for a 10-round game with 2 humans and 2 bots: **~$0.09-0.12**
+depending on bot level. Images are $0.07 of that; two Rookie bots add under a
+tenth of a cent, two Master bots about $0.03. See [benchmark/RESULTS.md](benchmark/RESULTS.md)
+for the breakdown.
 
 ## Word List
 
