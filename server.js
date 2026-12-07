@@ -481,6 +481,10 @@ function createLobby(hostSocketId, hostName) {
     
     // Game state
     roundNumber: 0,
+    // Changes whenever a round starts or the game is reset, so async bot work
+    // can tell that the round it was started for is gone (see scheduleBotSubmission).
+    // roundNumber can't do this: it goes back to 0 on reset and repeats next game.
+    roundId: 0,
     communityDice: [],
     modifier: null,
     recentModifiers: [], // Track recent modifier indices to reduce repeats
@@ -648,6 +652,7 @@ function rollModifier(lobby) {
 // Start a new round in a lobby
 function startNewRound(lobby) {
   lobby.roundNumber++;
+  lobby.roundId++;
   lobby.communityDice = rollCommunityDice(lobby);
   lobby.modifier = rollModifier(lobby);
   lobby.playerSubmissions.clear();
@@ -1863,10 +1868,16 @@ function scheduleBotSubmission(lobby, botPlayer) {
   const tier = BOT_TIERS[difficulty];
   console.log(`[AI] ${botPlayer.name} starting word generation...`);
 
+  // The round is over once it is revealed, or once the host ends the game or
+  // starts a new one. A reset clears the dice and modifier, so carrying on
+  // would validate against empty dice and then crash reading the null modifier.
+  const roundId = lobby.roundId;
+  const roundOver = () => lobby.revealed || lobby.roundId !== roundId;
+
   (async () => {
 
-    if (lobby.revealed) {
-      console.log(`[AI] ${botPlayer.name} skipped - round already revealed`);
+    if (roundOver()) {
+      console.log(`[AI] ${botPlayer.name} skipped - round already over`);
       return;
     }
 
@@ -1892,7 +1903,7 @@ function scheduleBotSubmission(lobby, botPlayer) {
         BOT_SUBMIT_MARGIN_SECONDS,
         generateBotWord(lobby, botPlayer, rejectedWords, budgetMs)
       );
-      if (lobby.revealed) return;
+      if (roundOver()) return;
 
       if (words === BOT_DEADLINE) {
         console.log(`[AI] ${botPlayer.name} out of time mid-request (${lobby.timerRemaining}s left) - falling back`);
@@ -1927,7 +1938,7 @@ function scheduleBotSubmission(lobby, botPlayer) {
 
     // Safety net so a bot never misses a round. Only reached when the LLM gave
     // us nothing usable in the time available.
-    if (lobby.revealed) return;
+    if (roundOver()) return;
     const fallback = pickFallbackWordForPlayer(lobby, botPlayer, tier.fallbackTarget);
     if (fallback?.isValid) {
       submitBotWord(lobby, botPlayer, fallback);
@@ -1935,7 +1946,11 @@ function scheduleBotSubmission(lobby, botPlayer) {
     } else {
       console.log(`[AI] ${botPlayer.name} has no legal word for these dice`);
     }
-  })();
+  })().catch(err => {
+    // Nothing awaits this task, so an uncaught error here would take down the
+    // whole server and every lobby on it. Lose this bot's turn instead.
+    console.error(`[AI] ${botPlayer.name} word generation failed:`, err);
+  });
 }
 
 // Submit bot's word (same logic as human submission)
@@ -2568,6 +2583,7 @@ io.on('connection', (socket) => {
     // Reset game state
     lobby.status = 'waiting';
     lobby.roundNumber = 0;
+    lobby.roundId++; // abandon any bot work still in flight for the old round
     lobby.communityDice = [];
     lobby.modifier = null;
     lobby.playerSubmissions.clear();
@@ -2603,6 +2619,7 @@ io.on('connection', (socket) => {
     // Reset game state
     lobby.status = 'waiting';
     lobby.roundNumber = 0;
+    lobby.roundId++; // abandon any bot work still in flight for the old round
     lobby.communityDice = [];
     lobby.modifier = null;
     lobby.playerSubmissions.clear();
