@@ -1,7 +1,7 @@
 // Bot benchmark runner. Plays each candidate (model + reasoning setting) through
 // every round in scenarios.json using the game's own bot code: the same prompt
 // (generateBotWord), the same re-ranking of candidates (pickBestLegalWord), and
-// the same single retry with rejected words fed back. A round scores the share
+// the same retries with rejected words fed back (BOT_MAX_ATTEMPTS). A round scores the share
 // of that round's best possible score the bot's word was worth, or 0 if the LLM
 // never produced a legal word (in a game the fallback would cover that).
 //
@@ -18,6 +18,9 @@
 //   --parallel <n>       candidates run at the same time (default 4)
 //   --concurrency <n>    rounds in flight per candidate (default 4)
 //   --out <file>         results file (default benchmark/results/<today>.jsonl)
+//   --attempts <n>       LLM calls per round (default: the game's BOT_MAX_ATTEMPTS).
+//                        Each row records attempts used, so one run at a high
+//                        limit shows how any lower limit would have done.
 const fs = require('fs');
 const path = require('path');
 const { AsyncLocalStorage } = require('async_hooks');
@@ -33,6 +36,7 @@ const opts = {
   parallel: Number(args.parallel || 4),
   concurrency: Number(args.concurrency || 4),
   out: args.out || path.join(__dirname, 'results', `${today}.jsonl`),
+  attempts: args.attempts ? Number(args.attempts) : null,
 };
 // Per-call timeout. Real rounds give a bot up to the round timer (75s by default)
 // minus a margin; a candidate this slow would be unplayable anyway.
@@ -70,6 +74,7 @@ globalThis.fetch = async (url, init) => {
 const log = console.log.bind(console);
 console.log = console.warn = console.error = () => {};
 const game = require('../server.js');
+const maxAttempts = opts.attempts || game.BOT_MAX_ATTEMPTS;
 
 const { scenarios } = JSON.parse(fs.readFileSync(path.join(__dirname, 'scenarios.json'), 'utf8'));
 let candidates = JSON.parse(fs.readFileSync(opts.candidates, 'utf8'));
@@ -92,7 +97,7 @@ const rounds = scenarios.slice(0, opts.rounds).map(buildRound);
 async function playRound(candidate, round) {
   const rejected = [];
   let pick = null, attempts = 0;
-  while (attempts < 2 && !pick) {
+  while (attempts < maxAttempts && !pick) {
     attempts++;
     const words = await game.generateBotWord(round.lobby, round.bot, rejected, CALL_TIMEOUT_MS, candidate);
     if (words) pick = game.pickBestLegalWord(round.lobby, round.bot, words, rejected);
@@ -123,7 +128,7 @@ async function runCandidate(candidate) {
         scenario: round.id, word: pick?.word || null, score: pick?.score || 0,
         best: round.best.score, bestWord: round.best.word,
         share: round.best.score ? (pick?.score || 0) / round.best.score : 0,
-        attempts, ms, cost: roundCost,
+        attempts, maxAttempts, ms, cost: roundCost,
         truncated: calls.filter(c => c.finish === 'length').length,
         error: calls.find(c => c.error)?.error || null,
       };
@@ -142,7 +147,7 @@ async function runCandidate(candidate) {
 }
 
 (async () => {
-  log(`${candidates.length} candidates x ${rounds.length} rounds -> ${path.relative(process.cwd(), opts.out)} (budget $${opts.budget})`);
+  log(`${candidates.length} candidates x ${rounds.length} rounds, up to ${maxAttempts} attempts ->${path.relative(process.cwd(), opts.out)} (budget $${opts.budget})`);
   let i = 0;
   await Promise.all(Array.from({ length: opts.parallel }, async () => {
     while (i < candidates.length) await runCandidate(candidates[i++]);

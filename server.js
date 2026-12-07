@@ -114,6 +114,12 @@ const DEFAULT_BOT_LEVEL = 3;
 // Easy bot is level 2's exact setting; the old Hard bot scored between 4 and 5.
 const LEGACY_BOT_DIFFICULTY = { easy: 2, hard: 5 };
 
+// LLM calls a bot gets per round before the server plays the fallback word.
+// Each call asks for five candidate words and a retry is told which were
+// rejected and why. The round clock can cut attempts short (see
+// scheduleBotSubmission). The benchmark plays with this same limit.
+const BOT_MAX_ATTEMPTS = 2;
+
 function getBotLevel(botPlayer) {
   return BOT_LEVELS.find(l => l.level === botPlayer.botLevel)
     || BOT_LEVELS.find(l => l.level === DEFAULT_BOT_LEVEL);
@@ -1939,9 +1945,7 @@ function scheduleBotSubmission(lobby, botPlayer) {
       return;
     }
 
-    // Two tries is plenty: one call returns five candidates, so needing a retry
-    // is rare and further attempts mostly burn clock.
-    const maxAttempts = Number.isFinite(botPlayer.botRetries) ? botPlayer.botRetries : 2;
+    const maxAttempts = Number.isFinite(botPlayer.botRetries) ? botPlayer.botRetries : BOT_MAX_ATTEMPTS;
     const rejectedWords = []; // fed back so a retry avoids the same dead ends
     let attempts = 0;
 
@@ -2289,9 +2293,8 @@ io.on('connection', (socket) => {
       ? `🤖 ${availableNames[Math.floor(Math.random() * availableNames.length)]} ${level.emoji}`
       : `🤖 Bot ${usedNames.length + 1} ${level.emoji}`;
 
-    // One call returns several candidate words, so retries are rarely needed and
-    // a server-side fallback covers the rest (see scheduleBotSubmission).
-    const retries = Number.isFinite(Number(data.retries)) ? Number(data.retries) : 2;
+    // Attempts per round; see BOT_MAX_ATTEMPTS.
+    const retries = Number.isFinite(Number(data.retries)) ? Number(data.retries) : BOT_MAX_ATTEMPTS;
 
     lobby.players.set(botId, {
       visibleId: botId,
@@ -2840,6 +2843,7 @@ if (require.main === module) {
 
 module.exports = {
   BOT_LEVELS,
+  BOT_MAX_ATTEMPTS,
   BOT_SYSTEM_PROMPT,
   LETTERS,
   MODIFIERS,
