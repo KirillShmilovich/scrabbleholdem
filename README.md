@@ -60,24 +60,30 @@ and can be overridden per slot without editing code:
 | Slot | Env var | Default | Used for |
 |------|---------|---------|----------|
 | Bots | `LLM_BOT_MODEL` | `openai/gpt-5.6-luna` | AI players' word choices |
-| Flavour text | `LLM_FLAVOUR_MODEL` | `openai/gpt-5.6-luna` | Fun facts, definitions, image prompts |
-| Images | `LLM_IMAGE_MODEL` | `black-forest-labs/flux.2-klein-4b` | Fun fact illustrations |
+| Flavour text | `LLM_FLAVOUR_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | Fun facts, definitions, image prompts |
+| Images | `LLM_IMAGE_MODEL` | `recraft/recraft-v4.1-flash` | Fun fact illustrations |
 
 Flavour text runs with reasoning off — it appears on the results screen while
-players are reading, so latency beats polish. `meta/muse-spark-1.3-contributor`
-is noticeably more accurate on obscure Scrabble words if you would rather trade
-a few seconds for that.
+players are reading, so latency beats polish. DeepSeek V4.1 Flash was the
+fastest model tested for this (~0.7s a call) and the most accurate on obscure
+Scrabble words; GPT-5.6/6 Luna made up definitions for words like FUGIO or KHI.
+It is served by many third-party hosts, so the odd call can be slower.
+
+Recraft v4.1 Flash makes an image in ~1.4s for $0.007, against ~3.2s and $0.014
+for `black-forest-labs/flux.2-klein-4b`, which follows prompts slightly more
+closely. Recraft's WebP images are ~1.2 MB (Flux's JPEGs ~350 KB) and are sent
+to every player, so on slow mobile data Flux can arrive first.
 
 **Bot difficulty is the reasoning setting, not the model or the prompt.** Both
 tiers send the identical prompt (`BOT_SYSTEM_PROMPT`); easy runs with reasoning
-off, hard with `effort: 'minimal'` (see `BOT_TIERS`). The bot asks for five
+off, hard with `effort: 'low'` (see `BOT_TIERS`). The bot asks for five
 ranked candidate words and the server picks the best legal one, working out the
 tile assignment itself. If the model returns nothing usable before the round
 clock runs out, the server plays a brute-forced fallback word scaled to that
 tier's strength, so **a bot never misses a round**.
 
-Rough cost for a 10-round game with 3 humans and 2 bots: **~$0.16**, about 90% of
-which is image generation.
+Rough cost for a 10-round game with 3 humans and 2 bots: **~$0.09**, about three
+quarters of which is image generation.
 
 ## Word List
 
