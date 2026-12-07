@@ -64,18 +64,19 @@ All LLM calls go through OpenRouter. Flavour text and image defaults live in
 
 Bots use a different model per difficulty level (`BOT_LEVELS` in `server.js`):
 
-| Level | Model | Reasoning | Benchmark score | Cost per 10-round game |
-|-------|-------|-----------|-----------------|------------------------|
-| 1 Rookie 🐣 | `nvidia/nemotron-3-super-120b-a12b` | off | 68.1% | $0.0004 |
-| 2 Casual 🌱 | `google/gemini-3.1-flash-lite` | off | 75.9% | $0.0009 |
-| 3 Skilled 🎯 | `particle-ai/particle-1` | off | 82.4% | $0.0003 |
-| 4 Expert 🔥 | `z-ai/glm-5.4` | effort low | 88.8% | $0.016 |
-| 5 Master 👑 | `openai/gpt-6.2-sol` | effort low | 93.8% | $0.016 |
+| Level | Model | Reasoning | Benchmark score | Turn time, typical / slowest | Cost per 10-round game |
+|-------|-------|-----------|-----------------|------------------------------|------------------------|
+| 1 Rookie 🐣 | `nvidia/nemotron-3-super-120b-a12b` | off | 68.1% | 0.6s / 2.8s | $0.0004 |
+| 2 Casual 🌱 | `google/gemini-3.1-flash-lite` | off | 75.9% | 0.5s / 2.4s | $0.0009 |
+| 3 Skilled 🎯 | `particle-ai/particle-1` | off | 82.4% | 0.3s / 2.7s | $0.0003 |
+| 4 Expert 🔥 | `z-ai/glm-5.4` | effort low | 88.8% | 1.3s / 7.1s | $0.016 |
+| 5 Master 👑 | `openai/gpt-6.2-sol` | effort low | 93.8% | 2.3s / 6.3s | $0.016 |
 
 The score is the average share of each round's best possible score that the
 bot's word was worth, over the 200 fixed rounds of the bot benchmark
 ([benchmark/](benchmark/README.md)). Levels were picked from that benchmark to
-be evenly spread, fast (typical turns 0.3-2.3s) and reliable: each found its
+be evenly spread, fast (typical turns 0.3-2.3s, none over 7.1s in 200
+rounds, where a round lasts at least 30s) and reliable: each found its
 own legal word in every one of the 200 rounds. [benchmark/RESULTS.md](benchmark/RESULTS.md)
 keeps the history of runs and why each level uses its model. Players see only
 the level names on a weakest-to-strongest scale.

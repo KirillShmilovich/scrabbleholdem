@@ -31,9 +31,11 @@ calls per round (`BOT_MAX_ATTEMPTS`, currently 4).
 - **Tries**: the call limit the candidate was run with. Runs can use a higher
   limit (`--attempts`) to see how many calls a model needs; the report still
   scores them at the game's limit.
-- **Turn p50 / p90**: wall time for a whole bot turn, retries included. This is
-  how long players wait on the bot. It depends on OpenRouter's providers that
-  day, so treat it as a rough guide.
+- **Turn p50 / p90 / max**: wall time for a whole bot turn, retries included:
+  the typical turn, the slowest 10%, and the slowest of all rounds. This is how
+  long players wait on the bot. Levels should stay well inside the round timer
+  (30s at the shortest setting). It depends on OpenRouter's providers that day,
+  so treat it as a rough guide.
 - **$ per turn / $ per game**: OpenRouter's reported cost of one bot turn, and
   of one bot over a 10-round game. RESULTS.md also estimates what a whole game
   costs, images and flavour text included.
@@ -80,7 +82,8 @@ after are not comparable.
 - Levels should be well separated, roughly 5-10 points apart, so a player can
   tell them apart over a game. Scores bunch up below 100% at the top, so the
   last step can be a little smaller as long as it is clearly measurable.
-- Prefer fast models: a turn over ~5s makes players wait at the end of a round.
+- Prefer fast models: a typical turn under ~3s and p90 under ~5s. A slow bot
+  makes players wait at the end of a round, or runs out of round and falls back.
 - A level's model must find its own legal word in every round within the call
   limit (100% "Found a word" over 200 rounds), so the fallback never plays for
   it. Weaker models tend to miss more, which is what limits how weak Rookie can be.

@@ -71,7 +71,7 @@ const summary = [...byCandidate.entries()].map(([candidate, rs]) => {
     ci: 1.96 * sd / Math.sqrt(n),
     found: counted.filter(r => r.found).length / n,
     tries: Math.min(limit, ...rs.map(r => r.maxAttempts || 2)),
-    p50: pct(ms, 0.5) / 1000, p90: pct(ms, 0.9) / 1000,
+    p50: pct(ms, 0.5) / 1000, p90: pct(ms, 0.9) / 1000, max: ms[ms.length - 1] / 1000,
     costPerTurn,
     costPerGame: costPerTurn * ROUNDS_PER_GAME,
     level: BOT_LEVELS.find(l => sameSettings(l, rs[0])),
@@ -82,10 +82,10 @@ const reasoningText = r => (r?.enabled === false ? 'off' : r?.effort ? `effort $
 const out = [
   `Scored at up to ${limit} LLM calls per round. "$ per game" is one bot over a ${ROUNDS_PER_GAME}-round game.`,
   '',
-  '| Level | Candidate | Model | Reasoning | Rounds | Tries | Score (95% CI) | Found a word | Turn p50 / p90 | $ per turn | $ per game |',
+  '| Level | Candidate | Model | Reasoning | Rounds | Tries | Score (95% CI) | Found a word | Turn p50 / p90 / max | $ per turn | $ per game |',
   '|---|---|---|---|---|---|---|---|---|---|---|',
   ...summary.map(s => `| ${s.level ? `${s.level.level} ${s.level.name}` : ''} | ${s.candidate} | \`${s.model}\` | ${reasoningText(s.reasoning)} | ${s.n} | ${s.tries} | ` +
-    `**${(s.mean * 100).toFixed(1)}%** ± ${(s.ci * 100).toFixed(1)} | ${(s.found * 100).toFixed(1)}% | ${s.p50.toFixed(1)}s / ${s.p90.toFixed(1)}s | ` +
+    `**${(s.mean * 100).toFixed(1)}%** ± ${(s.ci * 100).toFixed(1)} | ${(s.found * 100).toFixed(1)}% | ${s.p50.toFixed(1)}s / ${s.p90.toFixed(1)}s / ${s.max.toFixed(1)}s | ` +
     `$${s.costPerTurn.toFixed(5)} | $${s.costPerGame.toFixed(4)} |`),
 ];
 log(out.join('\n'));
