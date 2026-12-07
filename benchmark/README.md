@@ -68,8 +68,9 @@ after are not comparable.
 
 ## Choosing levels
 
-- Levels should be well separated: at least 5 points apart, so a player can
-  tell them apart over a game.
+- Levels should be well separated, roughly 5-10 points apart, so a player can
+  tell them apart over a game. Scores bunch up below 100% at the top, so the
+  last step can be a little smaller as long as it is clearly measurable.
 - Prefer fast models: a turn over ~5s makes players wait at the end of a round.
 - Prefer models that almost always find a legal word (95%+).
 - Cost per turn barely matters at these prices, but between two similar

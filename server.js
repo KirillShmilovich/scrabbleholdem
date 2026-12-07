@@ -103,15 +103,16 @@ const LLM_CONFIG = {
 // in /api/v1/models). Some models cannot turn reasoning off, and an effort level
 // the model does not list may be silently mapped to another.
 const BOT_LEVELS = [
-  { level: 1, name: 'Rookie', emoji: '🐣', model: 'nvidia/nemotron-3.5-lightning', reasoning: { enabled: false }, maxTokens: 600, score: 0.60 },
-  { level: 2, name: 'Casual', emoji: '🌱', model: 'openai/gpt-5.6-luna', reasoning: { enabled: false }, maxTokens: 600, score: 0.72 },
-  { level: 3, name: 'Skilled', emoji: '🎯', model: 'particle-ai/particle-1', reasoning: { enabled: false }, maxTokens: 600, score: 0.83 },
-  { level: 4, name: 'Expert', emoji: '🔥', model: 'z-ai/glm-5.4', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.90 },
-  { level: 5, name: 'Master', emoji: '👑', model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.95 },
+  { level: 1, name: 'Rookie', emoji: '🐣', model: 'nvidia/nemotron-3.5-lightning', reasoning: { enabled: false }, maxTokens: 600, score: 0.645 },
+  { level: 2, name: 'Casual', emoji: '🌱', model: 'openai/gpt-5.6-luna', reasoning: { enabled: false }, maxTokens: 600, score: 0.721 },
+  { level: 3, name: 'Skilled', emoji: '🎯', model: 'particle-ai/particle-1', reasoning: { enabled: false }, maxTokens: 600, score: 0.816 },
+  { level: 4, name: 'Expert', emoji: '🔥', model: 'z-ai/glm-5.4', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.888 },
+  { level: 5, name: 'Master', emoji: '👑', model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.938 },
 ];
-const DEFAULT_BOT_LEVEL = 4;
-// Clients from before levels existed send a difficulty name instead.
-const LEGACY_BOT_DIFFICULTY = { easy: 2, hard: 4 };
+const DEFAULT_BOT_LEVEL = 3;
+// Clients from before levels existed send a difficulty name instead. The old
+// Easy bot is level 2's exact setting; the old Hard bot scored between 4 and 5.
+const LEGACY_BOT_DIFFICULTY = { easy: 2, hard: 5 };
 
 function getBotLevel(botPlayer) {
   return BOT_LEVELS.find(l => l.level === botPlayer.botLevel)
