@@ -65,13 +65,21 @@ candidate whose median turn is over 15 seconds, since that is too slow to play.
 
 ## Changing a level
 
-1. Add the candidate to `candidates.json` and run it on all 200 rounds.
-2. Run `report.js` and compare it with the current levels, which the table marks.
-3. Update the level in `BOT_LEVELS`: `model`, `reasoning`, `maxTokens`, and
-   `score` (the benchmark score as a fraction; it also sets the fallback's
-   strength). Players never see scores or models, only the level names on a
-   weakest-to-strongest scale.
-4. Add a dated entry to `RESULTS.md` with the table and what changed.
+For example, when a new model comes out:
+
+1. Add it to `candidates.json` and run it on all 200 rounds:
+   `node benchmark/run.js --only "new-model off"`. The current levels don't
+   need re-running: the rounds are fixed, so their earlier results still count.
+2. Compare it with the current levels, which the table marks:
+   `node benchmark/report.js results/<older>.jsonl ... results/<today>.jsonl`.
+   It needs 100% "Found a word", a fast turn, and a score that fits the ladder
+   (see [Choosing levels](#choosing-levels)).
+3. Update the level in `BOT_LEVELS` in `server.js`: `model`, `reasoning`,
+   `maxTokens`, and `score` (the benchmark score as a fraction; it also sets
+   the fallback's strength). Players never see scores or models, only the level
+   names on a weakest-to-strongest scale.
+4. Add a dated entry to `RESULTS.md` with the table and what changed, and
+   update the bot levels table in the main [README](../README.md).
 
 Re-run every level, not just the new candidate, if the bot prompt, the word
 picking, the scoring rules or `scenarios.json` change: scores from before and

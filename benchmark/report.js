@@ -22,7 +22,9 @@ let limit = BOT_MAX_ATTEMPTS;
 const files = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--attempts') limit = Number(argv[++i]);
-  else files.push(argv[i]);
+  // Paths can be given from the current directory or from benchmark/, so
+  // `results/x.jsonl` works from the repo root as well as from benchmark/.
+  else files.push(fs.existsSync(argv[i]) ? argv[i] : path.join(__dirname, argv[i]));
 }
 const resultsDir = path.join(__dirname, 'results');
 if (!files.length) {
