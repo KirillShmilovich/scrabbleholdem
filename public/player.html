@@ -520,7 +520,7 @@
       left: 0;
       right: 0;
       margin-bottom: 4px;
-      background: rgba(30, 30, 40, 0.98);
+      background: rgb(30, 30, 40);
       border: 1px solid rgba(139, 92, 246, 0.4);
       border-radius: 8px;
       overflow: hidden;
@@ -550,35 +550,41 @@
       background: rgba(139, 92, 246, 0.2);
     }
 
-    .add-bot-option-label {
-      display: flex;
-      align-items: center;
-      gap: var(--space-sm);
-    }
-
-    .add-bot-option-desc {
-      font-size: 0.75rem;
-      color: rgba(255, 255, 255, 0.5);
-    }
-
     .difficulty-badge {
       padding: 2px 6px;
       border-radius: 4px;
       font-size: 0.7rem;
       font-weight: 600;
       text-transform: uppercase;
+      --level-color: 167, 139, 250;
+      background: rgba(var(--level-color), 0.18);
+      color: rgb(var(--level-color));
+      border: 1px solid rgba(var(--level-color), 0.45);
+      white-space: nowrap;
     }
 
-    .difficulty-badge.easy {
-      background: rgba(34, 197, 94, 0.2);
-      color: #4ade80;
-      border: 1px solid rgba(34, 197, 94, 0.4);
+    /* One colour per bot level, weakest (1) to strongest (5). After
+       .difficulty-badge so a level's colour beats the default above. */
+    .level-1 { --level-color: 74, 222, 128; }
+    .level-2 { --level-color: 45, 212, 191; }
+    .level-3 { --level-color: 250, 204, 21; }
+    .level-4 { --level-color: 248, 113, 113; }
+    .level-5 { --level-color: 192, 132, 252; }
+
+    .level-meter {
+      display: inline-flex;
+      gap: 3px;
     }
 
-    .difficulty-badge.hard {
-      background: rgba(239, 68, 68, 0.2);
-      color: #f87171;
-      border: 1px solid rgba(239, 68, 68, 0.4);
+    .level-meter span {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    .level-meter span.on {
+      background: rgb(var(--level-color));
     }
 
     .start-game-btn {
@@ -2300,19 +2306,8 @@
       </div>
       <div class="add-bot-dropdown" id="addBotDropdown">
         <button class="add-bot-btn" id="addBotBtn">+ Add AI Player</button>
-        <div class="add-bot-dropdown-menu">
-          <button class="add-bot-option" data-difficulty="easy">
-            <span class="add-bot-option-label">
-              <span class="difficulty-badge easy">Easy</span>
-              Add Easy Bot
-            </span>
-          </button>
-          <button class="add-bot-option" data-difficulty="hard">
-            <span class="add-bot-option-label">
-              <span class="difficulty-badge hard">Hard</span>
-              Add Hard Bot
-            </span>
-          </button>
+        <div class="add-bot-dropdown-menu" id="addBotMenu">
+          <!-- One option per difficulty level, built from /api/bot-levels -->
         </div>
       </div>
     </div>
@@ -2873,7 +2868,7 @@
             <div>
               ${p.isReconnecting ? '<span class="reconnecting-indicator">reconnecting...</span>' : ''}
               ${!p.isConnected && !p.isReconnecting && !p.isBot ? '<span class="reconnecting-indicator" style="color: #6b7280;">offline</span>' : ''}
-              ${p.isBot ? `<span class="waiting-player-badge bot">AI</span><span class="difficulty-badge ${p.botDifficulty || 'hard'}">${p.botDifficulty || 'hard'}</span>` : ''}
+              ${p.isBot ? `<span class="waiting-player-badge bot">AI</span><span class="difficulty-badge level-${p.botLevel}">${p.botLevelName || `Level ${p.botLevel}`}</span>` : ''}
               ${p.isHost ? '<span class="waiting-player-badge">Host</span>' : ''}
               ${p.visibleId === session?.visibleId ? '<span class="waiting-player-badge you">You</span>' : ''}
               ${p.isBot && isHost ? `<button class="remove-bot-btn" data-bot-id="${p.visibleId}">x</button>` : ''}
@@ -3037,14 +3032,32 @@
       }
     });
 
-    // Handle bot difficulty selection
-    document.querySelectorAll('.add-bot-option').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const difficulty = btn.dataset.difficulty;
-        socket.emit('lobby:addBot', { difficulty });
-        addBotDropdown.classList.remove('open');
-      });
+    // Build the difficulty menu from the server's levels, weakest first. Players
+    // only see a name and a strength scale; which model backs each level, and how
+    // it scored on the bot benchmark, stays server-side.
+    const addBotMenu = document.getElementById('addBotMenu');
+    function renderBotLevels(levels) {
+      const maxLevel = Math.max(...levels.map(l => l.level));
+      addBotMenu.innerHTML = levels.map(l => `
+        <button class="add-bot-option level-${l.level}" data-level="${l.level}">
+          <span class="difficulty-badge level-${l.level}">${l.emoji || ''} ${l.name}</span>
+          <span class="level-meter" aria-label="Strength ${l.level} of ${maxLevel}">
+            ${Array.from({ length: maxLevel }, (_, i) => `<span class="${i < l.level ? 'on' : ''}"></span>`).join('')}
+          </span>
+        </button>
+      `).join('');
+    }
+    fetch('/api/bot-levels')
+      .then(res => res.json())
+      .then(renderBotLevels)
+      .catch(() => renderBotLevels([1, 2, 3, 4, 5].map(level => ({ level, name: `Level ${level}` }))));
+
+    addBotMenu.addEventListener('click', (e) => {
+      const option = e.target.closest('.add-bot-option');
+      if (!option) return;
+      e.stopPropagation();
+      socket.emit('lobby:addBot', { level: Number(option.dataset.level) });
+      addBotDropdown.classList.remove('open');
     });
 
     elements.startGameBtn.addEventListener('click', () => {

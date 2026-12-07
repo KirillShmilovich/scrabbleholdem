@@ -57,14 +57,19 @@ app.get('/api/dictionary', (req, res) => {
   res.sendFile(path.join(__dirname, 'data', 'words.txt'));
 });
 
+// Bot difficulty levels for the add-bot menu: just names on a weakest-to-
+// strongest scale. Models and benchmark scores stay server-side.
+app.get('/api/bot-levels', (req, res) => {
+  res.json(BOT_LEVELS.map(({ level, name, emoji }) => ({ level, name, emoji })));
+});
+
 // ============================================================================
 // LLM Configuration (centralized)
 // ============================================================================
 const LLM_CONFIG = {
   apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
   imageUrl: 'https://openrouter.ai/api/v1/images',
-  // Bots: one model for both difficulties. See BOT_TIERS.
-  botModel: process.env.LLM_BOT_MODEL || 'openai/gpt-5.6-luna',
+  // Bots pick their model per difficulty level. See BOT_LEVELS.
   // Fun facts, word definitions, image prompts. These land on the results screen
   // while players are reading it, so latency matters more than polish. Chosen for
   // being the fastest model tested here (~0.7s) and the most accurate on obscure
@@ -80,17 +85,42 @@ const LLM_CONFIG = {
   }
 };
 
-// Bot difficulty is the reasoning setting and nothing else — same model, same
-// prompt for both tiers, so strength differences come from how hard it thinks.
-// fallbackTarget is the fraction of the optimal score the server-side safety net
-// aims for when the LLM never returns a usable word, so a whiffing bot still
-// plays at roughly its own strength.
-// Effort levels differ per model: GPT Luna has no 'minimal' (OpenRouter quietly
-// ran it as 'low'), so name a level the bot model actually lists.
-const BOT_TIERS = {
-  easy: { reasoning: { enabled: false }, maxTokens: 600, fallbackTarget: 0.55 },
-  hard: { reasoning: { effort: 'low' }, maxTokens: 3000, fallbackTarget: 0.9 },
-};
+// Bot difficulty levels, weakest first. A level is a model plus a reasoning
+// setting; every level sends the same prompt (BOT_SYSTEM_PROMPT), so strength
+// comes only from which model answers and how hard it thinks.
+//
+// Levels are calibrated on the bot benchmark (benchmark/), a fixed set of rounds
+// played with this exact prompt and word-picking logic. `score` is a level's
+// result there: the average share of each round's best possible score that its
+// word was worth. Change a level only after benchmarking the replacement, and
+// record the run in benchmark/RESULTS.md, which keeps the history.
+//
+// `score` also sets the fallback: when the LLM returns nothing usable in time,
+// the server plays a brute-forced word worth about that share of the best, so a
+// bot that whiffs still plays at roughly its own level.
+//
+// Reasoning options differ per model (OpenRouter lists them under `reasoning`
+// in /api/v1/models). Some models cannot turn reasoning off, and an effort level
+// the model does not list may be silently mapped to another.
+const BOT_LEVELS = [
+  { level: 1, name: 'Rookie', emoji: '🐣', model: 'nvidia/nemotron-3.5-lightning', reasoning: { enabled: false }, maxTokens: 600, score: 0.60 },
+  { level: 2, name: 'Casual', emoji: '🌱', model: 'openai/gpt-5.6-luna', reasoning: { enabled: false }, maxTokens: 600, score: 0.72 },
+  { level: 3, name: 'Skilled', emoji: '🎯', model: 'particle-ai/particle-1', reasoning: { enabled: false }, maxTokens: 600, score: 0.83 },
+  { level: 4, name: 'Expert', emoji: '🔥', model: 'z-ai/glm-5.4', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.90 },
+  { level: 5, name: 'Master', emoji: '👑', model: 'openai/gpt-6.2-sol', reasoning: { effort: 'low' }, maxTokens: 3000, score: 0.95 },
+];
+const DEFAULT_BOT_LEVEL = 4;
+// Clients from before levels existed send a difficulty name instead.
+const LEGACY_BOT_DIFFICULTY = { easy: 2, hard: 4 };
+
+function getBotLevel(botPlayer) {
+  return BOT_LEVELS.find(l => l.level === botPlayer.botLevel)
+    || BOT_LEVELS.find(l => l.level === DEFAULT_BOT_LEVEL);
+}
+
+if (process.env.LLM_BOT_MODEL) {
+  console.warn('LLM_BOT_MODEL is no longer used: bot models are set per difficulty level in BOT_LEVELS (server.js).');
+}
 
 // Shared options for the non-bot flavour text calls.
 const FLAVOUR_OPTS = {
@@ -107,7 +137,7 @@ const FLAVOUR_OPTS = {
 
 // Call OpenRouter's chat completions API.
 // Options:
-//   model: model slug (default LLM_CONFIG.botModel)
+//   model: model slug (required)
 //   maxTokens: max output tokens (default 1500). For reasoning models this
 //     budget covers reasoning tokens too, so setting it too low returns empty
 //     content with finish_reason 'length'.
@@ -141,7 +171,7 @@ async function callOpenRouter(messages, options = {}) {
 
   try {
     const body = {
-      model: model || LLM_CONFIG.botModel,
+      model,
       messages,
       usage: { include: true },
     };
@@ -767,7 +797,8 @@ function getPlayerState(lobby, visibleId) {
       isConnected,
       isReconnecting,
       isBot,
-      botDifficulty: p.botDifficulty || null,
+      botLevel: p.isBot ? getBotLevel(p).level : null,
+      botLevelName: p.isBot ? getBotLevel(p).name : null,
     };
   });
 
@@ -1221,8 +1252,10 @@ function revealResults(lobby) {
 // Bot Player Functions
 // ============================================================================
 
-// Both difficulties share this prompt verbatim. Difficulty comes from the
-// reasoning setting in BOT_TIERS, not from the wording.
+// Every difficulty level shares this prompt verbatim. Difficulty comes from the
+// model and reasoning setting in BOT_LEVELS, not from the wording. The bot
+// benchmark (benchmark/) measures levels with this prompt, so changing it means
+// re-running the benchmark.
 //
 // The model is asked for WORDS ONLY; the server works out which tiles spell them
 // (resolveTilesForWord). Requiring the model to emit ordered tile ids was the
@@ -1243,14 +1276,14 @@ Give 5 DIFFERENT candidate words, ordered by how many points you think they scor
 Respond with JSON only: {"words":["W1","W2","W3","W4","W5"]}`;
 
 // Ask a bot's LLM for candidate words, best guess first.
+// `config` is the model and reasoning setting to use: the bot's level by default;
+// the benchmark passes candidate settings instead.
 // Returns an array of uppercase words, or null if nothing usable came back.
-async function generateBotWord(lobby, botPlayer, rejectedWords = [], timeoutMs = 60000) {
+async function generateBotWord(lobby, botPlayer, rejectedWords = [], timeoutMs = 60000, config = getBotLevel(botPlayer)) {
   const modifier = lobby.modifier;
   const communityDice = lobby.communityDice;
-  const difficulty = botPlayer.botDifficulty === 'easy' ? 'easy' : 'hard';
-  const tier = BOT_TIERS[difficulty];
 
-  console.log(`[AI] ${botPlayer.name} (${difficulty}) generating word: community=[${communityDice.map(d => d.letter).join(',')}] private=[${botPlayer.dice.map(d => d.letter).join(',')}] modifier=${modifier.shortName} on community-${modifier.dieIndex}`);
+  console.log(`[AI] ${botPlayer.name} (${config.name || config.model}) generating word: community=[${communityDice.map(d => d.letter).join(',')}] private=[${botPlayer.dice.map(d => d.letter).join(',')}] modifier=${modifier.shortName} on community-${modifier.dieIndex}`);
 
   let userPrompt = `Community letters: ${communityDice.map((d, i) => `${d.letter}${i === modifier.dieIndex ? ' [BONUS]' : ''}`).join(', ')}
 Player letters: ${botPlayer.dice.map(d => d.letter).join(', ')}
@@ -1269,9 +1302,9 @@ Bonus on community letter "${communityDice[modifier.dieIndex].letter}": ${modifi
     { role: 'system', content: BOT_SYSTEM_PROMPT },
     { role: 'user', content: userPrompt }
   ], {
-    model: LLM_CONFIG.botModel,
-    reasoning: tier.reasoning,
-    maxTokens: tier.maxTokens,
+    model: config.model,
+    reasoning: config.reasoning,
+    maxTokens: config.maxTokens,
     timeout: timeoutMs,
     provider: { sort: 'throughput' },
     label: `AI ${botPlayer.name}`,
@@ -1868,11 +1901,28 @@ function raceRoundDeadline(lobby, marginSeconds, promise) {
   return Promise.race([promise, deadline]).finally(() => clearInterval(poll));
 }
 
+// Pick the best-scoring legal word from an LLM's candidates. The model ranks by
+// its own guess at the scores, which is often wrong, so re-rank server-side.
+// Illegal candidates are added to rejectedWords with the reason, for the retry.
+// Returns the winning validation, or null if no candidate is legal.
+// Shared with the bot benchmark, so the benchmark scores bots the way games do.
+function pickBestLegalWord(lobby, botPlayer, words, rejectedWords) {
+  let best = null;
+  for (const word of words) {
+    const validation = resolveTilesForWord(lobby, botPlayer, word);
+    if (validation.isValid) {
+      if (!best || validation.score > best.score) best = validation;
+    } else {
+      rejectedWords.push({ word, reason: validation.reason });
+    }
+  }
+  return best;
+}
+
 // Start bot word submission immediately. Runs concurrently with the round timer,
 // so a bot gets the whole round to think.
 function scheduleBotSubmission(lobby, botPlayer) {
-  const difficulty = botPlayer.botDifficulty === 'easy' ? 'easy' : 'hard';
-  const tier = BOT_TIERS[difficulty];
+  const level = getBotLevel(botPlayer);
   console.log(`[AI] ${botPlayer.name} starting word generation...`);
 
   // The round is over once it is revealed, or once the host ends the game or
@@ -1922,18 +1972,7 @@ function scheduleBotSubmission(lobby, botPlayer) {
         continue;
       }
 
-      // Take the best-scoring legal candidate. The model ranks by its own guess
-      // at the scores, which is often wrong, so re-rank server-side.
-      let best = null;
-      for (const word of words) {
-        const validation = resolveTilesForWord(lobby, botPlayer, word);
-        if (validation.isValid) {
-          if (!best || validation.score > best.score) best = validation;
-        } else {
-          rejectedWords.push({ word, reason: validation.reason });
-        }
-      }
-
+      const best = pickBestLegalWord(lobby, botPlayer, words, rejectedWords);
       if (best) {
         submitBotWord(lobby, botPlayer, best);
         console.log(`[AI] ${botPlayer.name} submitted "${best.word}" (${best.score} pts) from candidates [${words.join(', ')}] after ${attempts} attempt(s)`);
@@ -1946,7 +1985,7 @@ function scheduleBotSubmission(lobby, botPlayer) {
     // Safety net so a bot never misses a round. Only reached when the LLM gave
     // us nothing usable in the time available.
     if (roundOver()) return;
-    const fallback = pickFallbackWordForPlayer(lobby, botPlayer, tier.fallbackTarget);
+    const fallback = pickFallbackWordForPlayer(lobby, botPlayer, level.score);
     if (fallback?.isValid) {
       submitBotWord(lobby, botPlayer, fallback);
       console.log(`[AI] ${botPlayer.name} submitted fallback "${fallback.word}" (${fallback.score} pts) after ${attempts} attempt(s)`);
@@ -2235,20 +2274,19 @@ io.on('connection', (socket) => {
 
     const botId = 'bot_' + Math.random().toString(36).substr(2, 6);
 
-    // Validate difficulty (default to 'hard' for backwards compatibility)
-    const difficulty = ['easy', 'hard'].includes(data.difficulty) ? data.difficulty : 'hard';
-    const difficultyEmoji = difficulty === 'easy' ? '🌱' : '🔥';
+    // Difficulty level 1-5 (BOT_LEVELS). Older clients send 'easy'/'hard'.
+    const requested = Number(data.level) || LEGACY_BOT_DIFFICULTY[data.difficulty] || DEFAULT_BOT_LEVEL;
+    const level = getBotLevel({ botLevel: requested });
 
-    // Pick a random unused bot name
-    const usedNames = new Set(
-      Array.from(lobby.players.values())
-        .filter(p => p.isBot)
-        .map(p => p.name)
-    );
-    const availableNames = BOT_NAMES.filter(n => !usedNames.has(`🤖 ${n} ${difficultyEmoji}`));
+    // Pick a random name no other bot in the lobby has, at any level, so two
+    // bots never differ only by their level emoji.
+    const usedNames = Array.from(lobby.players.values())
+      .filter(p => p.isBot)
+      .map(p => p.name);
+    const availableNames = BOT_NAMES.filter(n => !usedNames.some(used => used.startsWith(`🤖 ${n} `)));
     const botName = availableNames.length > 0
-      ? `🤖 ${availableNames[Math.floor(Math.random() * availableNames.length)]} ${difficultyEmoji}`
-      : `🤖 Bot ${usedNames.size + 1} ${difficultyEmoji}`;
+      ? `🤖 ${availableNames[Math.floor(Math.random() * availableNames.length)]} ${level.emoji}`
+      : `🤖 Bot ${usedNames.length + 1} ${level.emoji}`;
 
     // One call returns several candidate words, so retries are rarely needed and
     // a server-side fallback covers the rest (see scheduleBotSubmission).
@@ -2261,11 +2299,11 @@ io.on('connection', (socket) => {
       totalPoints: 0,
       isHost: false,
       isBot: true,
-      botDifficulty: difficulty,
+      botLevel: level.level,
       botRetries: retries,
     });
 
-    console.log(`[AI] Added AI player ${botId} (${difficulty}) to lobby ${lobby.code}`);
+    console.log(`[AI] Added AI player ${botId} (level ${level.level} ${level.name}, ${level.model}) to lobby ${lobby.code}`);
     broadcastPlayerList(lobby);
   });
 
@@ -2754,7 +2792,8 @@ function broadcastPlayerList(lobby) {
       isConnected,
       isReconnecting, // True for first 30 seconds after disconnect
       isBot,
-      botDifficulty: p.botDifficulty || null,
+      botLevel: p.isBot ? getBotLevel(p).level : null,
+      botLevelName: p.isBot ? getBotLevel(p).name : null,
     };
   });
   
@@ -2783,13 +2822,33 @@ function getLocalIP() {
 const PORT = process.env.PORT || 3000;
 const serverStartTime = new Date();
 
-server.listen(PORT, '0.0.0.0', () => {
-  const localIP = getLocalIP();
-  
-  console.log('\n🎲 Scrabble Hold\'em Server Started!\n');
-  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-  console.log(`🎮 Play:     http://${localIP}:${PORT}`);
-  console.log(`⏰ Started:  ${serverStartTime.toISOString()}`);
-  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
-  console.log('Note: Lobbies are stored in memory. Server restart = lobbies lost.\n');
-});
+// Listen only when run directly (`node server.js`). The bot benchmark
+// (benchmark/run.js) requires this file for the bot functions below.
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', () => {
+    const localIP = getLocalIP();
+
+    console.log('\n🎲 Scrabble Hold\'em Server Started!\n');
+    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+    console.log(`🎮 Play:     http://${localIP}:${PORT}`);
+    console.log(`⏰ Started:  ${serverStartTime.toISOString()}`);
+    console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+    console.log('Note: Lobbies are stored in memory. Server restart = lobbies lost.\n');
+  });
+}
+
+module.exports = {
+  BOT_LEVELS,
+  BOT_SYSTEM_PROMPT,
+  LETTERS,
+  MODIFIERS,
+  createLobby,
+  resetDeck,
+  rollCommunityDice,
+  rollModifier,
+  rollPlayerDice,
+  computeBestWordForPlayer,
+  generateBotWord,
+  pickBestLegalWord,
+  pickFallbackWordForPlayer,
+};
