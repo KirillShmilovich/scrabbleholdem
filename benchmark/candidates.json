@@ -1,4 +1,7 @@
 [
+  { "label": "llama-3.1-8b", "model": "meta-llama/llama-3.1-8b-instruct", "reasoning": { "enabled": false }, "maxTokens": 600 },
+  { "label": "qwen3.5-9b off", "model": "qwen/qwen3.5-9b", "reasoning": { "enabled": false }, "maxTokens": 600 },
+  { "label": "nemotron-3-super off", "model": "nvidia/nemotron-3-super-120b-a12b", "reasoning": { "enabled": false }, "maxTokens": 600 },
   { "label": "nemotron-3.5-lightning off", "model": "nvidia/nemotron-3.5-lightning", "reasoning": { "enabled": false }, "maxTokens": 600 },
   { "label": "hy4-flash off", "model": "tencent/hy4-flash", "reasoning": { "enabled": false }, "maxTokens": 600 },
   { "label": "gpt-5.6-luna off", "model": "openai/gpt-5.6-luna", "reasoning": { "enabled": false }, "maxTokens": 600 },
