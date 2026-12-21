@@ -88,8 +88,11 @@ reload:
   seconds and replaced.
 
 Lobbies live in memory, so a server restart or deploy ends running games.
-Players are warned when it happens and land back on the start screen with
-their name kept.
+Players land back on the start screen with their name kept and a note that the
+server was restarted: every server start has its own id (`bootId` in the
+snapshot), so the app can tell a restart from a game that simply ended. On
+Render, connections move to the new server as soon as it is live, before the
+old one is told to stop, so there is no way to warn players beforehand.
 
 ## AI Models
 

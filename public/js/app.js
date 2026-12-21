@@ -65,6 +65,13 @@
     const initial = p.isBot ? '🤖' : (Array.from(String(p.name || '?').trim())[0] || '?').toUpperCase();
     return `<span class="avatar ${extra}" style="--av: var(--av-${(p.colorIndex ?? 0) % 12})" aria-hidden="true">${esc(initial)}</span>`;
   }
+  // "Waiting for the host to …", or an explanation if the host has dropped out.
+  function hostWaitHTML(action) {
+    const h = state.lobby?.players.find(p => p.visibleId === state.lobby.hostId);
+    const name = `<b>${esc(displayName(h))}</b>`;
+    if (h && h.connection !== 'online') return `${name} dropped out. If they're not back soon, the controls pass to someone else.`;
+    return `Waiting for ${name} to ${action}…`;
+  }
   const medal = (place) => ({ 1: '🥇', 2: '🥈', 3: '🥉' }[place] || (place ? String(place) : '–'));
 
   // ---------------------------------------------------------------------------
@@ -310,14 +317,16 @@
     state.pendingJoin = null;
     setBusy(false);
     if (err.code === 'NOT_FOUND') {
+      const knownBoot = state.bootId || (state.session?.lobbyCode === err.lobbyCode && state.session.bootId);
       if (state.session && state.session.lobbyCode === err.lobbyCode) clearSession();
       setUrl(null);
       // Only explain if they were in (or linked to) that game just now, not
       // when opening the app days after their last game.
       const explain = wasAuto && (state.rejoinViaLink || state.lobby);
-      enterHome(explain
-        ? `Game ${err.lobbyCode} has ended. Games reset if the server restarts, so start a new one.`
-        : null);
+      const restarted = knownBoot && err.bootId && knownBoot !== err.bootId;
+      enterHome(!explain ? null : restarted
+        ? `The game server was just updated or restarted, which ends games in progress. Sorry about that! Start a new game below.`
+        : `Game ${err.lobbyCode} has ended. Start a new one below.`);
       if (!wasAuto) showFormError(`No game with code ${err.lobbyCode}. Check the code and try again.`);
       return;
     }
@@ -407,8 +416,9 @@
     $('takeover').hidden = true;
     state.you = snap.you;
     state.lobby = snap.lobby;
+    state.bootId = snap.bootId;
     state.phase = snap.phase;
-    saveSession({ lobbyCode: snap.lobby.code, visibleId: snap.you.visibleId, token: snap.you.token, name: snap.you.name });
+    saveSession({ lobbyCode: snap.lobby.code, visibleId: snap.you.visibleId, token: snap.you.token, name: snap.you.name, bootId: snap.bootId });
     rememberName(snap.you.name);
     setUrl(snap.lobby.code);
     loadDictionary();
@@ -656,7 +666,7 @@
     $('startBtn').hidden = !host;
     $('startBtn').textContent = lobby.players.length > 1 ? `Start with ${lobby.players.length} players` : 'Start solo game';
     $('lobbyWait').hidden = host;
-    $('lobbyWait').innerHTML = `Waiting for <b>${esc(displayName(hostPlayer()))}</b> to start the game…`;
+    $('lobbyWait').innerHTML = hostWaitHTML('start the game');
   }
 
   function levelMeter(level) {
@@ -1273,9 +1283,7 @@
     $('nextBtn').disabled = false;
     $('nextBtn').textContent = res.isLastRound ? '🏆 See final results' : `Start round ${res.roundNumber + 1}`;
     $('resultsWait').hidden = host;
-    $('resultsWait').innerHTML = res.isLastRound
-      ? `Waiting for <b>${esc(displayName(hostPlayer()))}</b> to show the final results…`
-      : `Waiting for <b>${esc(displayName(hostPlayer()))}</b> to start round ${res.roundNumber + 1}…`;
+    $('resultsWait').innerHTML = hostWaitHTML(res.isLastRound ? 'show the final results' : `start round ${res.roundNumber + 1}`);
   }
 
   $('nextBtn').addEventListener('click', async () => {
@@ -1376,7 +1384,7 @@
     const host = isHost();
     $('playAgainBtn').hidden = !host;
     $('finalWait').hidden = host;
-    $('finalWait').innerHTML = `Waiting for <b>${esc(displayName(hostPlayer()))}</b> to start a new game…`;
+    $('finalWait').innerHTML = hostWaitHTML('start a new game');
   }
 
   $('playAgainBtn').addEventListener('click', async () => {

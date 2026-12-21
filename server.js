@@ -36,6 +36,10 @@ app.set('trust proxy', 1);
 // covers server restarts and long absences. Recovery used to restore the socket
 // without the lobby mapping the server had dropped on disconnect, leaving the
 // player connected but deaf.
+// Changes every time the server starts. A client that comes back to find its
+// game gone can tell from this that a restart or deploy ended it.
+const BOOT_ID = crypto.randomBytes(4).toString('hex');
+
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
   transports: ['websocket', 'polling'],
@@ -686,6 +690,7 @@ function buildSnapshot(lobby, visibleId) {
   }
 
   return {
+    bootId: BOOT_ID,
     you: player ? { visibleId: player.visibleId, name: player.name, isHost: player.isHost, token: player.token } : null,
     lobby: {
       code: lobby.code,
@@ -1612,6 +1617,7 @@ io.on('connection', (socket) => {
       socket.emit('lobby:error', {
         code: 'NOT_FOUND',
         lobbyCode: code,
+        bootId: BOOT_ID,
         message: `Lobby ${code || '?'} doesn't exist anymore.`,
       });
       return;
