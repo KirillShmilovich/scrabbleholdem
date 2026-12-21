@@ -23,9 +23,9 @@ Open the URL shown in the terminal on every phone. One person creates a game; th
 ## Game Flow
 
 1. **Lobby**: Host configures rounds (3-20) and timer, optionally adds AI players (five levels, Rookie to Master), then starts
-2. **Round**: The timer counts down. Each player's first word halves the remaining time (bots don't). Words can be changed until time's up, and a valid word you've spelled but not submitted counts at the buzzer. Once everyone has a word in, the round ends early
-3. **Results**: Everyone's words and scores, the best word each player could have made, definitions, and an AI-generated fun fact and picture about the round's words
-4. **Repeat** until all rounds complete, then view final standings
+2. **Round**: Tap letters to spell; drag them in the word to reorder, tap one to put it back, hold ⌫ to clear, or shuffle the letters for a fresh look. A keyboard works too. The timer counts down. Each player's first word halves the remaining time (bots don't). Words can be changed until time's up, and a valid word you've spelled but not submitted counts at the buzzer. Once everyone has a word in, the round ends early
+3. **Results**: Words are revealed from last place to first (tap to skip), with scores, the best word each player could have made, definitions, and an AI-generated fun fact and picture about the round's words. The host starts the next round whenever they like; if all the other players tap Ready, it starts by itself 10 seconds later
+4. **Repeat** until all rounds complete, then see the podium and final standings
 
 ## Modifiers
 
@@ -58,7 +58,9 @@ Each round, one community die gets a random modifier:
 | `lib/llm.js` | OpenRouter calls: fun facts, images, definitions |
 | `public/js/scoring.js` | The scoring rules, shared by the server and the browser |
 | `public/js/app.js` | The game client |
+| `public/js/sound.js` | Sound effects, made in the browser (switch in the menu) |
 | `public/css/app.css` | Styles |
+| `public/fonts/` | The two fonts (OFL), served from here so a slow font host can't hold up the page |
 | `public/player.html` | The page (served at `/` and `/play/CODE`) |
 
 ## Connections and reconnecting
@@ -69,20 +71,30 @@ reload:
 
 - **The server owns the game.** Whenever a phone connects, comes back to the
   foreground or comes back online, it asks for a snapshot (`lobby:sync`) and
-  redraws the right screen from it: lobby, round (with its letters, timer and any
-  word already submitted), results or final standings.
+  redraws the right screen from it: lobby, round (with its letters, timer and the
+  word being spelled or already submitted), results or final standings.
 - **Seats are kept for the whole game.** A player who drops out is shown as
   reconnecting, then away; their score is kept and they can rejoin at any time.
   Away players don't hold up the round. Each seat has a secret token, so nobody
-  can take over someone else's seat. Players are only removed after 3 minutes
-  away while the game is *not* running.
+  can take over the seat of someone who is connected. Players are only removed
+  after 10 minutes away while the game is *not* running and someone else is there.
+- **Coming back from another browser or phone.** The token lives in the browser
+  that joined. If a link opens somewhere else (a messaging app's built-in
+  browser, say), the join screen lists the players who have dropped out, and
+  tapping your name picks up your seat, score and word. Anyone with the code can
+  do this, but only for a seat nobody is connected to.
+- **An empty lobby is kept for 30 minutes**, so a host can leave the app to send
+  the invite. (A free Render instance goes to sleep when it has no visitors,
+  which ends it sooner.)
+- **Create, Join, Submit and Leave survive a dead connection**: they are sent
+  again after the reconnect.
 - **The host role moves** to another player if the host is gone for 20s during a
   game (60s in the lobby), so a game never gets stuck.
 - **A stale connection can't unseat a player.** On phones, the old connection
   often times out seconds after the new one has joined; only the current
   connection counts.
 - **Opening the game in a second tab** moves the seat there and tells the
-  first tab, which can take it back.
+  first tab, which can take it back. A tab in the background never takes it.
 - The screen is kept awake during a game (Wake Lock API), and every action has
   an acknowledgement with a timeout, so a dead connection is noticed within
   seconds and replaced.

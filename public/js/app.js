@@ -4,7 +4,7 @@
 // suspects its connection, it asks for a snapshot (`session`) and redraws the
 // right screen from it, so a phone that slept, switched apps or reloaded
 // always lands back in the game where everyone else is.
-/* global io, Scoring */
+/* global io, Scoring, Sound */
 (() => {
   'use strict';
 
@@ -72,6 +72,12 @@
     if (h && h.connection !== 'online') return `${name} dropped out. If they're not back soon, the controls pass to someone else.`;
     return `Waiting for ${name} to ${action}…`;
   }
+  // A bonus's colour, with dark text on the light ones.
+  function modStyle(mod) {
+    const color = /^#[0-9a-f]{6}$/i.test(mod?.color) ? mod.color : '#d4af37';
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+    return `--mod:${color};--mod-ink:${r * 0.299 + g * 0.587 + b * 0.114 > 130 ? '#1c1503' : '#fff'}`;
+  }
   const medal = (place) => ({ 1: '🥇', 2: '🥈', 3: '🥉' }[place] || (place ? String(place) : '–'));
 
   // ---------------------------------------------------------------------------
@@ -85,8 +91,10 @@
     screen: 'boot',
     round: null,
     selection: [], // tile ids in word order
+    tileOrder: null, // { community, player }: die indexes in the order shown
     rerollMode: false,
     submitting: false,
+    retry: null, // { tileIds } submitted while the connection was down
     results: null,
     openDefs: new Set(),
     final: null,
@@ -114,6 +122,8 @@
       const scroller = $(`screen-${name}`).querySelector('.scroll');
       if (scroller) scroller.scrollTop = 0;
       closeSheets();
+      stopReveal();
+      $('toasts').replaceChildren(); // they were about the previous screen
     }
     updateWakeLock();
     if (name === 'round') startTimerLoop();
@@ -131,10 +141,12 @@
   }
 
   let openSheet = null;
+  let returnFocus = null;
   function openSheetNamed(name) {
     closeSheets();
     if (name === 'menu') renderMenu();
     if (name === 'bots') renderBotLevels();
+    if (name === 'rename') $('renameInput').value = state.you?.name || '';
     const sheet = $(`sheet-${name}`);
     if (!sheet) return;
     $('sheetBackdrop').hidden = false;
@@ -144,11 +156,17 @@
       sheet.classList.add('open');
     });
     openSheet = sheet;
+    returnFocus = document.activeElement;
+    document.querySelectorAll('.screen').forEach(el => { el.inert = true; });
+    (sheet.querySelector('input') || sheet).focus({ preventScroll: true });
   }
   function closeSheets() {
     if (!openSheet) return;
     const sheet = openSheet;
     openSheet = null;
+    settleConfirm(false);
+    document.querySelectorAll('.screen').forEach(el => { el.inert = false; });
+    if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
     sheet.classList.remove('open');
     $('sheetBackdrop').classList.remove('open');
     setTimeout(() => {
@@ -156,6 +174,23 @@
       if (!openSheet) $('sheetBackdrop').hidden = true;
     }, 220);
   }
+  // Ask before doing something that can't be undone. Resolves true or false.
+  let answerConfirm = null;
+  function askConfirm(title, body, yes) {
+    openSheetNamed('confirm');
+    $('confirmTitle').textContent = title;
+    $('confirmBody').textContent = body;
+    $('confirmYes').textContent = yes;
+    return new Promise((resolve) => { answerConfirm = resolve; });
+  }
+  function settleConfirm(answer) {
+    const resolve = answerConfirm;
+    answerConfirm = null;
+    resolve?.(answer);
+  }
+  $('confirmYes').addEventListener('click', () => { settleConfirm(true); closeSheets(); });
+  $('confirmNo').addEventListener('click', closeSheets);
+
   document.addEventListener('click', (e) => {
     const opener = e.target.closest('[data-open]');
     if (opener) {
@@ -204,13 +239,17 @@
   }
   $('connAction').addEventListener('click', () => location.reload());
 
-  // Rejoin our seat if this tab has one for the lobby in the URL.
+  // Rejoin our seat if this tab has one for the lobby in the URL. Not once the
+  // game has been opened somewhere else: then only "Play here" takes it back.
+  let replaced = false;
+  let previousSocket = null;
   function rejoin() {
+    if (replaced) return true;
     const code = urlCode();
     const s = state.session;
     if (s && s.token && (!code || code === s.lobbyCode)) {
       state.rejoinViaLink = !!code;
-      socket.emit('lobby:join', { code: s.lobbyCode, existingId: s.visibleId, token: s.token, rejoinOnly: true });
+      socket.emit('lobby:join', { code: s.lobbyCode, existingId: s.visibleId, token: s.token, rejoinOnly: true, background: document.hidden, previousSocket });
       return true;
     }
     return false;
@@ -219,7 +258,10 @@
   socket.on('connect', () => {
     everConnected = true;
     setConnection(true);
-    if (!rejoin() && state.screen === 'boot') enterHome();
+    if (leaving) sendLeave();
+    if (seatRequest) sendSeatRequest();
+    else if (!rejoin() && state.screen === 'boot') enterHome();
+    previousSocket = socket.id;
   });
 
   socket.on('disconnect', () => setConnection(false));
@@ -232,23 +274,27 @@
   });
 
   // A connection can look alive after the phone slept while the server has
-  // long since dropped it. Ask for a snapshot; no answer means it's dead.
+  // long since dropped it. Ask something; no answer means it's dead.
   let checking = false;
   function checkConnection() {
-    if (!state.session || checking) return;
+    if (checking || replaced) return;
     if (!socket.connected) {
       socket.connect();
       return;
     }
     checking = true;
-    socket.timeout(3000).emit('lobby:sync', {}, (err) => {
+    // In a game the answer is a fresh snapshot, which redraws the screen.
+    socket.timeout(1500).emit(state.lobby ? 'lobby:sync' : 'conn:check', {}, (err) => {
       checking = false;
-      if (err) {
-        setConnection(false);
-        socket.disconnect();
-        socket.connect();
-      }
+      if (err) reconnect();
     });
+  }
+  function reconnect() {
+    if (socket.connected) {
+      setConnection(false);
+      socket.disconnect();
+    }
+    socket.connect();
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
@@ -264,13 +310,13 @@
     return new Promise((resolve) => {
       if (!socket.connected) {
         checkConnection();
-        resolve({ ok: false, message: 'Not connected — reconnecting…' });
+        resolve({ ok: false, offline: true, message: 'Not connected. Reconnecting…' });
         return;
       }
       socket.timeout(timeout).emit(event, data, (err, res) => {
         if (err) {
           checkConnection();
-          resolve({ ok: false, message: 'No answer from the server — retrying…' });
+          resolve({ ok: false, offline: true, message: 'No answer from the server. Try again in a moment.' });
         } else {
           resolve(res || { ok: true });
         }
@@ -300,9 +346,11 @@
   socket.on('session', applySnapshot);
 
   socket.on('session:replaced', () => {
+    replaced = true;
     $('takeover').hidden = false;
   });
   $('takeoverBtn').addEventListener('click', () => {
+    replaced = false;
     $('takeover').hidden = true;
     if (!socket.connected) socket.connect();
     else rejoin();
@@ -313,6 +361,7 @@
   });
 
   socket.on('lobby:error', (err) => {
+    seatRequest = null;
     const wasAuto = !state.pendingJoin;
     state.pendingJoin = null;
     setBusy(false);
@@ -335,6 +384,11 @@
       enterHome('You were away for a while and lost your seat. Join again below.', err.lobbyCode);
       return;
     }
+    if (err.code === 'SEAT_MOVED') {
+      clearSession();
+      enterHome(err.message, err.lobbyCode);
+      return;
+    }
     enterHome(null, err.lobbyCode);
     showFormError(err.message || 'Could not join that game.');
   });
@@ -350,9 +404,13 @@
   socket.on('lobby:playersUpdated', (data) => {
     if (!state.lobby) return;
     Object.assign(state.lobby, { players: data.players, settings: data.settings, status: data.status, hostId: data.hostId });
+    setAutoNext(data.autoNextMs);
     if (state.you) state.you.isHost = data.hostId === state.you.visibleId;
     if (state.screen === 'lobby') renderLobby();
-    if (state.screen === 'round') renderRoundPlayers();
+    if (state.screen === 'round') {
+      renderRoundPlayers();
+      renderWord();
+    }
     if (state.screen === 'results') renderResultsFooter();
     if (state.screen === 'final') renderFinalFooter();
   });
@@ -378,15 +436,18 @@
     if (!state.round || roundId !== state.round.roundId) return;
     setTimer(remaining, total);
     const isMe = playerName === state.you?.name;
-    toast(isMe ? `⚡ You locked in, clock halved to ${fmtTime(remaining)}` : `⚡ ${playerName} locked in, clock halved`, 'flash');
+    note(`⚡ Time halved · ${isMe ? 'you\'re in' : `${playerName} is in`}`);
     const t = $('timer');
     t.classList.remove('halved');
     void t.offsetWidth;
     t.classList.add('halved');
-    if (!isMe) haptic([12, 40, 12]);
+    if (!isMe) {
+      Sound.play('halved');
+      haptic([12, 40, 12]);
+    }
   });
 
-  socket.on('game:roundResults', (results) => enterResults(results));
+  socket.on('game:roundResults', (results) => enterResults(results, true));
 
   socket.on('game:funFact', ({ roundId, status, text }) => {
     if (!state.results || state.results.roundId !== roundId) return;
@@ -411,6 +472,9 @@
 
   function applySnapshot(snap) {
     if (!snap || !snap.you || !snap.lobby) return;
+    if (leaving?.existingId === snap.you.visibleId) return; // a late answer from a game we've left
+    seatRequest = null;
+    replaced = false;
     state.pendingJoin = null;
     setBusy(false);
     $('takeover').hidden = true;
@@ -418,8 +482,8 @@
     state.lobby = snap.lobby;
     state.bootId = snap.bootId;
     state.phase = snap.phase;
+    setAutoNext(snap.autoNextMs);
     saveSession({ lobbyCode: snap.lobby.code, visibleId: snap.you.visibleId, token: snap.you.token, name: snap.you.name, bootId: snap.bootId });
-    rememberName(snap.you.name);
     setUrl(snap.lobby.code);
     loadDictionary();
 
@@ -441,7 +505,7 @@
         enterRound(snap.round, false);
         break;
       case 'results':
-        enterResults(snap.results);
+        enterResults(snap.results, false);
         break;
       case 'final':
         enterFinal(snap.final);
@@ -466,7 +530,12 @@
         state.dict = set;
         if (state.screen === 'round') renderWord();
       })
-      .catch(() => { dictPromise = null; });
+      .catch(() => {
+        // Try again shortly; until then the server checks words on submit.
+        state.dictFailed = true;
+        if (state.screen === 'round') renderWord();
+        setTimeout(() => { dictPromise = null; loadDictionary(); }, 8000);
+      });
     return dictPromise;
   }
 
@@ -474,7 +543,7 @@
   // Home: create or join
   // ---------------------------------------------------------------------------
   function setBusy(busy) {
-    for (const id of ['createBtn', 'joinBtn', 'joinLinkBtn']) $(id).disabled = busy;
+    document.querySelectorAll('#createBtn, #joinBtn, #joinLinkBtn, .claim-btn').forEach(b => { b.disabled = busy; });
   }
   function showFormError(message) {
     $('homeError').textContent = message;
@@ -498,7 +567,6 @@
     $('homeJoin').hidden = !code;
     $('joinPreview').hidden = true;
     show('home');
-    if (code && !$('nameInput').value) $('nameInput').focus();
 
     if (code) {
       state.joinCode = code;
@@ -521,9 +589,14 @@
           <div class="eyebrow">You're invited</div>
           <div class="preview-title">${esc(info.hostName || 'A friend')}'s game</div>
           <div class="preview-meta"><span class="preview-code">${esc(code)}</span><span>${plural(info.playerCount, 'player')}</span></div>
-          <p class="muted small">${esc(where)}</p>`;
+          <p class="muted small">${esc(where)}</p>
+          ${info.awayPlayers?.length ? `
+            <div class="claim">
+              <div class="claim-label">Already playing? Pick up where you left off:</div>
+              ${info.awayPlayers.map(p => `<button type="button" class="claim-btn" data-claim="${esc(p.visibleId)}">${avatar(p, 'avatar-sm')}<span>I'm ${esc(p.name)}</span></button>`).join('')}
+            </div>` : ''}`;
       } catch {
-        /* offline; the join attempt will report */
+        if (state.joinCode === code) $('joinPreview').innerHTML = `<div class="eyebrow">Joining game</div><div class="preview-code">${esc(code)}</div>`;
       }
     } else if (state.session?.lobbyCode) {
       // A game this browser was in: offer to go back to it.
@@ -554,34 +627,61 @@
     show('boot');
   }
 
+  // Left blank, you play as the suggestion shown in the box.
+  const NAME_A = ['Wobbly', 'Jolly', 'Sneaky', 'Fuzzy', 'Zesty', 'Lucky', 'Mighty', 'Sleepy', 'Dizzy', 'Swift', 'Cosmic', 'Bouncy', 'Witty', 'Quirky', 'Plucky', 'Jazzy'];
+  const NAME_B = ['Otter', 'Toucan', 'Badger', 'Moose', 'Gecko', 'Panda', 'Walrus', 'Lemur', 'Puffin', 'Yak', 'Ferret', 'Koala', 'Newt', 'Quokka', 'Heron', 'Bison'];
+  const pickFrom = (list) => list[Math.floor(Math.random() * list.length)];
+  const suggestName = () => { $('nameInput').placeholder = `${pickFrom(NAME_A)} ${pickFrom(NAME_B)}`; };
+  suggestName();
+  $('nameDice').addEventListener('click', () => {
+    suggestName();
+    $('nameInput').value = '';
+    haptic(6);
+  });
+
   function readName() {
-    const name = $('nameInput').value.trim();
-    if (!name) {
-      showFormError('Pick a name first.');
-      $('nameInput').focus();
-      return null;
+    const typed = $('nameInput').value.trim();
+    if (typed) rememberName(typed);
+    return typed || $('nameInput').placeholder;
+  }
+
+  // Create, join or pick up a seat. The answer is a snapshot or an error; until
+  // one arrives this is kept and sent again after a reconnect, so tapping Join
+  // on a connection that has just died still gets you in.
+  let seatRequest = null;
+  const joinKey = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+  function requestSeat(event, data) {
+    showFormError('');
+    setBusy(true);
+    state.pendingJoin = event === 'lobby:create' ? 'create' : data.code;
+    seatRequest = { event, data: { ...data, joinKey }, tries: 0 };
+    if (socket.connected) sendSeatRequest();
+    else socket.connect();
+  }
+  function sendSeatRequest() {
+    const req = seatRequest;
+    if (++req.tries > 4) {
+      seatRequest = null;
+      setBusy(false);
+      showFormError("Can't reach the server. Check your connection and try again.");
+      return;
     }
-    rememberName(name);
-    return name;
+    if (req.tries > 1) showFormError('Reconnecting…');
+    socket.timeout(4000).emit(req.event, req.data, (err) => {
+      if (err && seatRequest === req) reconnect(); // sent again on connect
+    });
   }
 
   function joinGame(code) {
     const name = readName();
-    if (!name) return;
     if (!/^[A-Z0-9]{4}$/.test(code)) {
       showFormError('Game codes are 4 letters.');
       $('codeInput').focus();
       return;
     }
-    showFormError('');
-    setBusy(true);
-    state.pendingJoin = code;
     const s = state.session;
-    if (s && s.lobbyCode === code && s.token) {
-      socket.emit('lobby:join', { code, name, existingId: s.visibleId, token: s.token });
-    } else {
-      socket.emit('lobby:join', { code, name });
-    }
+    const seat = s && s.lobbyCode === code && s.token ? { existingId: s.visibleId, token: s.token } : {};
+    requestSeat('lobby:join', { code, name, ...seat });
   }
 
   $('homeForm').addEventListener('submit', (e) => {
@@ -595,12 +695,12 @@
       joinGame($('codeInput').value.trim().toUpperCase());
       return;
     }
-    const name = readName();
-    if (!name) return;
-    showFormError('');
-    setBusy(true);
-    state.pendingJoin = 'create';
-    socket.emit('lobby:create', { name });
+    requestSeat('lobby:create', { name: readName() });
+  });
+  $('joinPreview').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-claim]');
+    if (!btn) return;
+    requestSeat('lobby:join', { code: state.joinCode, claimId: btn.dataset.claim });
   });
   $('joinBtn').addEventListener('click', () => joinGame($('codeInput').value.trim().toUpperCase()));
   $('codeInput').addEventListener('input', (e) => {
@@ -656,6 +756,7 @@
             <div class="player-name">${esc(displayName(p))}${isMe ? ' <span class="you">(you)</span>' : ''}${p.isHost ? ' <span class="crown" title="Host">👑</span>' : ''}</div>
             <div class="player-sub">${bits.join(' · ')}</div>
           </div>
+          ${isMe ? '<button class="icon-btn icon-btn-sm" data-open="rename" aria-label="Change your name">✎</button>' : ''}
           ${canRemove ? `<button class="icon-btn icon-btn-sm" data-remove="${esc(p.visibleId)}" aria-label="Remove ${esc(displayName(p))}">✕</button>` : ''}
         </li>`;
     }).join('');
@@ -668,6 +769,18 @@
     $('lobbyWait').hidden = host;
     $('lobbyWait').innerHTML = hostWaitHTML('start the game');
   }
+
+  $('renameForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('renameInput').value.trim();
+    closeSheets();
+    if (!name || name === state.you?.name) return;
+    const res = await request('lobby:rename', { name });
+    if (!res.ok) { toast(res.message || 'Could not change your name', 'error'); return; }
+    if (state.you) state.you.name = res.name;
+    if (state.session) saveSession({ ...state.session, name: res.name });
+    rememberName(res.name);
+  });
 
   function levelMeter(level) {
     return `<span class="meter level-${level}" aria-label="Strength ${level} of 5">${[1, 2, 3, 4, 5].map(i => `<i class="${i <= level ? 'on' : ''}"></i>`).join('')}</span>`;
@@ -717,7 +830,7 @@
     if (remove && isHost()) {
       const p = state.lobby.players.find(x => x.visibleId === remove.dataset.remove);
       if (!p) return;
-      if (!p.isBot && !confirm(`Remove ${p.name} from the game?`)) return;
+      if (!p.isBot && !await askConfirm(`Remove ${p.name}?`, 'They can still come back with the invite link.', 'Remove')) return;
       const res = await request('lobby:kick', { playerId: p.visibleId });
       if (!res.ok && res.message) toast(res.message, 'error');
     }
@@ -805,6 +918,7 @@
         void num.offsetWidth;
         num.classList.add('pop');
         haptic(i === steps.length - 1 ? 30 : 10);
+        Sound.play(i === steps.length - 1 ? 'go' : 'count');
       }, Math.max(0, at)));
     });
     // Safety net if the first round never arrives (e.g. connection dropped).
@@ -819,25 +933,48 @@
   // ---------------------------------------------------------------------------
   // Round
   // ---------------------------------------------------------------------------
+  // Tile buttons are kept for the whole round and moved around, never redrawn:
+  // a tap can't land on a button that is just being replaced, press animations
+  // finish, and tiles can slide between the rack and the word.
+  const rackEls = new Map(); // tile id -> its button in a rack
+  const trayEls = new Map(); // tile id -> its button in the word being spelled
+
   function enterRound(round, fresh) {
     if (!round) return;
     hideCountdown();
-    const sameRound = state.round && state.round.roundId === round.roundId;
+    const sameRound = state.round?.roundId === round.roundId;
     state.round = round;
     state.results = null;
     state.phase = 'round';
     if (!sameRound) {
-      state.selection = round.submission ? [...round.submission.tileIds] : [];
+      state.selection = [...(round.submission?.tileIds || round.draft || [])];
+      state.tileOrder = { community: round.communityDice.map((_, i) => i), player: round.dice.map((_, i) => i) };
       state.rerollMode = false;
       state.submitting = false;
-    } else {
-      const valid = new Set(allTileIds());
-      state.selection = state.selection.filter(id => valid.has(id));
+      state.retry = null;
+      clearNote();
+      $('timer').classList.remove('halved'); // or it would play again
     }
+    const valid = new Set(allTileIds());
+    state.selection = state.selection.filter(id => valid.has(id));
+    // What the server has for us; if it missed something, renderWord resends it.
+    lastDraft = `${round.roundId}:${(round.draft || []).join(',')}`;
     setTimer(round.timerRemaining, round.timerTotal);
-    renderRound();
     show('round');
-    if (fresh && !sameRound) haptic(15);
+    renderRound();
+    if (fresh && !sameRound) {
+      const wait = showRoundCard(round);
+      dealIn(wait);
+      Sound.play('deal', wait / 1000);
+      haptic(15);
+    }
+    // Submit was pressed just as the connection dropped: send it again.
+    if (state.retry) {
+      const { tileIds } = state.retry;
+      state.retry = null;
+      if (round.submission?.tileIds.join() !== tileIds.join()) submitWord(tileIds);
+      else renderWord();
+    }
   }
 
   function allTileIds() {
@@ -845,65 +982,174 @@
     return [...r.communityDice.map((_, i) => `community-${i}`), ...r.dice.map((_, i) => `player-${i}`)];
   }
 
+  function dieFor(id) {
+    const [source, index] = id.split('-');
+    return (source === 'community' ? state.round.communityDice : state.round.dice)[Number(index)];
+  }
+
   function selectedTiles() {
     return Scoring.tilesFromIds(state.selection, state.round.communityDice, state.round.dice, state.round.modifier) || [];
   }
 
-  function tileHTML(id, die, { used = false, mod = null, own = false, swappable = false } = {}) {
+  function makeTile(id, small = false) {
+    const { modifier } = state.round;
+    const die = dieFor(id);
     const letter = String(die.letter);
-    return `<button class="tile ${own ? 'tile-own' : ''} ${used ? 'is-used' : ''} ${mod ? 'tile-mod' : ''} ${swappable ? 'is-swappable' : ''} ${letter.length > 1 ? 'tile-qu' : ''}"
-      data-tile="${id}" ${mod ? `style="--mod:${esc(mod.color)}"` : ''} aria-label="${esc(letter)}, ${die.points} point${die.points === 1 ? '' : 's'}${used ? ', in your word' : ''}" ${used && !swappable ? 'aria-pressed="true"' : ''}>
-      <span class="tile-letter">${esc(letter)}</span><span class="tile-pts">${die.points}</span>
-      ${mod ? `<span class="tile-flag">${esc(mod.shortName)}</span>` : ''}
-    </button>`;
+    const hasBonus = !!modifier && id === `community-${modifier.dieIndex}`;
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.dataset.tile = id;
+    el.className = ['tile', small && 'tile-sm', id.startsWith('player') && 'tile-own', hasBonus && 'tile-mod', letter.length > 1 && 'tile-qu'].filter(Boolean).join(' ');
+    if (hasBonus) el.style.cssText = modStyle(modifier);
+    el.setAttribute('aria-label', small ? `Remove ${letter}` : `${letter}, ${plural(die.points, 'point')}${hasBonus ? ', bonus letter' : ''}`);
+    el.innerHTML = `<span class="tile-letter">${esc(letter)}</span><span class="tile-pts">${die.points}</span>
+      ${hasBonus && !small ? `<span class="tile-flag">${esc(Scoring.modifierBadge(modifier))}</span>` : ''}`;
+    return el;
+  }
+
+  // Run `change`, then slide every tile in `els` from where it was to where it
+  // is now. `origin(id)` gives a starting point for tiles that weren't there.
+  function slideTiles(els, change, origin = () => null) {
+    const still = reducedMotion();
+    const before = new Map();
+    if (!still) {
+      for (const [id, el] of els) {
+        if (el === drag?.el) continue;
+        before.set(id, el.getBoundingClientRect());
+        el.getAnimations().forEach(a => a.cancel());
+      }
+    }
+    change();
+    if (still) return;
+    for (const [id, el] of els) {
+      if (el === drag?.el) continue;
+      slideFrom(el, before.get(id) || origin(id));
+    }
+  }
+  function slideFrom(el, from) {
+    if (!from || !from.width || reducedMotion()) return;
+    const to = el.getBoundingClientRect();
+    const dx = from.left - to.left;
+    const dy = from.top - to.top;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+    el.animate([
+      { transform: `translate(${dx}px, ${dy}px) scale(${from.width / to.width})`, transformOrigin: '0 0', zIndex: 3 },
+      { transform: 'none', transformOrigin: '0 0', zIndex: 3 },
+    ], { duration: 170, easing: 'cubic-bezier(0.2, 0.85, 0.3, 1)' });
   }
 
   function renderRound() {
     const r = state.round;
-    $('roundLabel').textContent = `Round ${r.roundNumber} of ${r.totalRounds}`;
+    if (!$('roundLabel').classList.contains('is-note')) $('roundLabel').textContent = `Round ${r.roundNumber} of ${r.totalRounds}`;
     renderRoundPlayers();
 
     const mod = r.modifier;
     const modLetter = mod ? r.communityDice[mod.dieIndex]?.letter : '';
     const desc = Scoring.describeModifier(mod, modLetter);
-    $('modifier').style.setProperty('--mod', mod?.color || '#d4af37');
-    $('modifierBadge').textContent = mod?.shortName || '';
+    $('modifier').style.cssText = modStyle(mod);
+    $('modifierBadge').textContent = Scoring.modifierBadge(mod);
     $('modifierCond').textContent = desc ? `${desc.condition}` : '';
-    $('modifierEffect').textContent = desc ? desc.effect : '';
-    $('modifier').title = mod ? `${mod.name}: ${mod.desc}` : '';
+    // "+4 points" is what the badge already says; "A scores ×3" adds something.
+    $('modifierEffect').textContent = desc && mod.multiplier > 1 ? desc.effect : '';
 
-    renderRacks();
+    // Only rebuild tiles whose letters changed, so a snapshot arriving
+    // mid-word (after a reconnect, say) doesn't disturb anything.
+    const key = JSON.stringify([r.roundId, r.communityDice, r.dice]);
+    if (key !== rackKey) {
+      rackKey = key;
+      rackEls.clear();
+      trayEls.forEach(el => el.remove());
+      trayEls.clear();
+      for (const [source, rack] of [['community', $('communityRack')], ['player', $('ownRack')]]) {
+        rack.replaceChildren(...state.tileOrder[source].map(i => {
+          const el = makeTile(`${source}-${i}`);
+          rackEls.set(`${source}-${i}`, el);
+          return el;
+        }));
+      }
+    }
     renderWord();
+  }
+  let rackKey = null;
+
+  // A beat between rounds, so nobody is still reading results when it starts.
+  // Taps go straight through it. Returns how long the deal should wait.
+  function showRoundCard(round) {
+    if (round.roundNumber === 1 || reducedMotion()) return 0; // round 1 has the 3-2-1
+    const last = round.roundNumber === round.totalRounds;
+    const el = $('roundCard');
+    el.textContent = last ? 'Final round' : `Round ${round.roundNumber}`;
+    el.hidden = false;
+    el.getAnimations().forEach(a => a.cancel());
+    el.animate([
+      { opacity: 0, transform: 'scale(0.8)' },
+      { opacity: 1, transform: 'none', offset: 0.22, easing: 'linear' },
+      { opacity: 1, transform: 'scale(1.03)', offset: 0.75, easing: 'ease-in' },
+      { opacity: 0, transform: 'scale(1.15)' },
+    ], { duration: 850, easing: 'ease-out' }).onfinish = () => { el.hidden = true; };
+    return 600;
+  }
+
+  function dealIn(wait = 0) {
+    if (reducedMotion()) return;
+    let i = 0;
+    for (const [id, el] of rackEls) {
+      const delay = wait + i++ * 55 + (id.startsWith('player') ? 100 : 0);
+      el.animate([
+        { transform: 'translateY(-46px) rotate(-10deg) scale(0.85)', opacity: 0 },
+        { transform: 'translateY(3px) rotate(1deg)', opacity: 1, offset: 0.7 },
+        { transform: 'none', opacity: 1 },
+      ], { duration: 340, delay, easing: 'ease-out', fill: 'backwards' });
+    }
   }
 
   function renderRoundPlayers() {
     if (!state.round || !state.lobby) return;
+    $('roundPlayers').classList.toggle('is-many', state.lobby.players.length > 6);
     $('roundPlayers').innerHTML = state.lobby.players.map(p => `
       <span class="mini ${p.hasSubmitted ? 'is-done' : ''} ${p.connection !== 'online' ? 'is-away' : ''}" title="${esc(displayName(p))}${p.hasSubmitted ? ' · locked in' : ''}">
         ${avatar(p, 'avatar-sm')}${p.hasSubmitted ? '<i class="mini-check">✓</i>' : ''}
       </span>`).join('');
   }
 
-  function renderRacks() {
-    const r = state.round;
-    const sel = new Set(state.selection);
-    const mod = r.modifier;
-    $('communityRack').innerHTML = r.communityDice.map((die, i) => {
-      const id = `community-${i}`;
-      return tileHTML(id, die, { used: sel.has(id), mod: mod && mod.dieIndex === i ? mod : null });
-    }).join('');
-    const canSwap = state.rerollMode;
-    $('ownRack').innerHTML = r.dice.map((die, i) => {
-      const id = `player-${i}`;
-      return tileHTML(id, die, { used: sel.has(id), own: true, swappable: canSwap });
-    }).join('');
+  // "Waiting for Sam and Priya", once your own word is in.
+  function waitingText() {
+    const names = state.lobby.players
+      .filter(p => p.visibleId !== state.you?.visibleId && !p.hasSubmitted && p.connection === 'online')
+      .map(displayName);
+    if (!names.length) return 'Everyone is in';
+    const shown = names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} others`] : names;
+    return `Waiting for ${shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}` : shown[0]}`;
+  }
 
-    const rerollAvailable = !r.hasRerolled && !r.submission;
-    const btn = $('rerollBtn');
-    btn.hidden = !rerollAvailable;
-    btn.textContent = state.rerollMode ? 'Cancel swap' : '↻ Swap one';
-    btn.classList.toggle('is-active', state.rerollMode);
-    $('ownRack').classList.toggle('is-swapping', state.rerollMode);
+  // Bring the tray's tiles in line with state.selection.
+  function renderTray(scored) {
+    const tray = $('tray');
+    const changed = [...trayEls.keys()].join() !== state.selection.join();
+    if (changed) {
+      const removed = [...trayEls].filter(([id]) => !state.selection.includes(id));
+      const removedFrom = removed.map(([id, el]) => [id, el.getBoundingClientRect()]);
+      slideTiles(trayEls, () => {
+        for (const [id, el] of removed) { el.remove(); trayEls.delete(id); }
+        const kept = new Map(trayEls);
+        trayEls.clear();
+        for (const id of state.selection) {
+          const el = kept.get(id) || makeTile(id, true);
+          trayEls.set(id, el);
+          tray.appendChild(el);
+        }
+      }, id => rackEls.get(id)?.getBoundingClientRect());
+      // Letters taken out of the word fly back to their place in the rack.
+      for (const [id, from] of removedFrom) if (rackEls.has(id)) slideFrom(rackEls.get(id), from);
+    }
+    let i = 0;
+    for (const el of trayEls.values()) {
+      const l = scored.letters[i++];
+      el.classList.toggle('is-boosted', l.boosted);
+      el.querySelector('.tile-pts').textContent = l.points;
+    }
+    $('trayHint').hidden = state.selection.length > 0;
+    $('trayHint').textContent = state.rerollMode ? 'Tap the letter of yours to swap' : 'Tap letters to spell a word';
   }
 
   function renderWord() {
@@ -913,32 +1159,29 @@
     const word = tiles.map(t => t.letter).join('').toUpperCase();
     const scored = Scoring.scoreTiles(tiles, r.modifier);
     const usesOwn = tiles.some(t => t.source === 'player');
-
-    // Word tray
-    if (!tiles.length) {
-      $('tray').innerHTML = `<span class="tray-hint">${state.rerollMode ? 'Tap one of your letters to swap it' : 'Tap letters to spell a word'}</span>`;
-    } else {
-      $('tray').innerHTML = tiles.map((t, i) => {
-        const l = scored.letters[i];
-        return `<button class="tile tile-sm ${t.source === 'player' ? 'tile-own' : ''} ${t.isModifier ? 'tile-mod' : ''} ${l.boosted ? 'is-boosted' : ''} ${t.letter.length > 1 ? 'tile-qu' : ''}"
-          data-tray="${i}" ${t.isModifier ? `style="--mod:${esc(r.modifier.color)}"` : ''} aria-label="Remove ${esc(t.letter)}">
-          <span class="tile-letter">${esc(t.letter)}</span><span class="tile-pts">${l.points}</span></button>`;
-      }).join('');
-      const last = $('tray').lastElementChild;
-      if (last && lastAdded === state.selection.length) last.classList.add('enter');
-    }
-    lastAdded = null;
-
-    // Validity
     const submission = r.submission;
-    const sameAsSubmitted = submission && submission.tileIds.join(',') === state.selection.join(',');
+
+    renderTray(scored);
+
+    const used = new Set(state.selection);
+    for (const [id, el] of rackEls) {
+      el.classList.toggle('is-used', used.has(id));
+      el.classList.toggle('is-swappable', state.rerollMode && id.startsWith('player'));
+      el.setAttribute('aria-pressed', String(used.has(id)));
+    }
+    $('rerollBtn').hidden = r.hasRerolled || !!submission;
+    $('rerollBtn').innerHTML = state.rerollMode ? 'Cancel' : '↻ Swap<span class="wide-only"> one</span>';
+    $('rerollBtn').classList.toggle('is-active', state.rerollMode);
+
+    // Is it a word?
+    const sameAsSubmitted = !!submission && submission.tileIds.join() === state.selection.join();
     let chip = '';
     let chipClass = '';
     let valid = false;
     if (tiles.length === 1) { chip = 'Keep going'; chipClass = 'muted'; }
     else if (tiles.length >= 2) {
       if (!usesOwn) { chip = 'Use one of your letters'; chipClass = 'warn'; }
-      else if (!state.dict) { chip = 'Checking…'; chipClass = 'muted'; valid = true; }
+      else if (!state.dict) { chip = state.dictFailed ? 'Submit to check' : 'Checking…'; chipClass = 'muted'; valid = true; }
       else if (state.dict.has(word)) { chip = sameAsSubmitted ? '✓ Locked in' : '✓ Valid word'; chipClass = 'ok'; valid = true; }
       else { chip = 'Not a word'; chipClass = 'bad'; }
     }
@@ -949,9 +1192,13 @@
     $('scoreValue').classList.toggle('is-empty', !tiles.length);
     $('scoreValue').classList.toggle('is-invalid', tiles.length > 0 && !valid);
 
-    // Bonus status
+    // The bonus: earned, missed or not used yet. Once locked in, who we're
+    // waiting for matters more.
     const modStatus = $('modStatus');
-    if (scored.modifierUsed) {
+    if (sameAsSubmitted) {
+      modStatus.textContent = `${waitingText()} · still editable`;
+      modStatus.className = 'mod-status waiting';
+    } else if (scored.modifierUsed) {
       modStatus.textContent = `${scored.modifierApplies ? '★' : '✗'} ${scored.status}`;
       modStatus.className = `mod-status ${scored.modifierApplies ? 'ok' : 'miss'}`;
     } else if (tiles.length && r.modifier) {
@@ -961,19 +1208,20 @@
       modStatus.textContent = '';
       modStatus.className = 'mod-status';
     }
+    $('modifier').classList.toggle('is-earned', valid && scored.modifierApplies);
 
     // Submit button
     const btn = $('submitBtn');
-    btn.classList.toggle('is-locked', !!sameAsSubmitted);
-    if (state.submitting) {
+    btn.classList.toggle('is-locked', sameAsSubmitted);
+    if (state.submitting || state.retry) {
       btn.disabled = true;
-      btn.textContent = 'Submitting…';
+      btn.textContent = state.retry ? 'Reconnecting…' : 'Submitting…';
     } else if (sameAsSubmitted) {
       btn.disabled = true;
       btn.textContent = `✓ Locked in · ${submission.score} pts`;
     } else if (tiles.length >= 2 && usesOwn && valid) {
       btn.disabled = false;
-      btn.textContent = submission ? `Change to ${word} · ${scored.score}` : `Submit ${word} · ${scored.score}`;
+      btn.textContent = `${submission ? 'Change to' : 'Submit'} ${word} · ${scored.score}`;
     } else {
       btn.disabled = true;
       btn.textContent = submission ? `Locked in: ${submission.word} · ${submission.score}` : 'Submit word';
@@ -983,7 +1231,7 @@
   }
 
   // Tell the server what we're spelling, so a valid word still counts if the
-  // clock runs out before we press Submit.
+  // clock runs out before we press Submit, and survives a reload.
   let draftTimer = null;
   let lastDraft = '';
   function syncDraft() {
@@ -993,97 +1241,196 @@
     if (key === lastDraft) return;
     clearTimeout(draftTimer);
     draftTimer = setTimeout(() => {
+      if (state.round?.roundId !== r.roundId || !socket.connected) return;
       lastDraft = key;
-      if (state.round === r && socket.connected) socket.emit('player:draft', { roundId: r.roundId, tileIds: [...state.selection] });
+      socket.emit('player:draft', { roundId: r.roundId, tileIds: [...state.selection] });
     }, 250);
   }
 
-  let lastAdded = null;
+  // Handle taps the moment a finger lands. `click` waits for it to lift, and
+  // browsers send none at all when two thumbs overlap, which dropped letters
+  // for fast typists. Clicks are still handled when no finger was involved
+  // (keyboards, screen readers).
+  function onPress(container, selector, handler) {
+    const pressed = new WeakSet();
+    container.addEventListener('pointerdown', (e) => {
+      const el = e.target.closest(selector);
+      if (!el || el.disabled || e.button > 0) return;
+      pressed.add(el);
+      const release = () => setTimeout(() => pressed.delete(el), 400);
+      window.addEventListener('pointerup', release, { once: true });
+      window.addEventListener('pointercancel', release, { once: true });
+      handler(el, e);
+    });
+    container.addEventListener('click', (e) => {
+      const el = e.target.closest(selector);
+      if (!el || (e.detail > 0 && pressed.has(el))) return;
+      handler(el, e);
+    });
+  }
+
   function toggleTile(id) {
     const idx = state.selection.indexOf(id);
-    if (idx >= 0) {
-      state.selection.splice(idx, 1);
-    } else {
+    if (idx >= 0) removeAt(idx);
+    else {
       state.selection.push(id);
-      lastAdded = state.selection.length;
+      Sound.play('place', state.selection.length);
+      haptic(6);
+      renderWord();
     }
+  }
+  function removeAt(index) {
+    if (index < 0 || index >= state.selection.length) return;
+    state.selection.splice(index, 1);
+    Sound.play('lift');
     haptic(6);
-    renderRacks();
+    renderWord();
+  }
+  function clearWord() {
+    if (!state.selection.length) return;
+    state.selection = [];
+    Sound.play('shuffle');
+    haptic(12);
     renderWord();
   }
 
-  $('communityRack').addEventListener('click', (e) => {
-    const tile = e.target.closest('[data-tile]');
-    if (tile && !state.rerollMode) toggleTile(tile.dataset.tile);
+  // Clicking a tile with a mouse shouldn't focus it, or Enter would press it
+  // again instead of submitting.
+  for (const id of ['communityRack', 'ownRack', 'tray']) $(id).addEventListener('mousedown', e => e.preventDefault());
+
+  onPress($('communityRack'), '.tile', (el) => { if (!state.rerollMode) toggleTile(el.dataset.tile); });
+  onPress($('ownRack'), '.tile', (el) => {
+    if (state.rerollMode) swapTile(Number(el.dataset.tile.split('-')[1]));
+    else toggleTile(el.dataset.tile);
   });
-  $('ownRack').addEventListener('click', (e) => {
-    const tile = e.target.closest('[data-tile]');
-    if (!tile) return;
-    if (state.rerollMode) swapTile(Number(tile.dataset.tile.split('-')[1]));
-    else toggleTile(tile.dataset.tile);
+
+  // In the word itself: tap a letter to take it out, drag it to move it.
+  let drag = null;
+  $('tray').addEventListener('pointerdown', (e) => {
+    const el = e.target.closest('.tile');
+    if (!el || drag || e.button > 0) return;
+    drag = { el, id: el.dataset.tile, pointer: e.pointerId, x: e.clientX, moved: false };
+    try { el.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   });
+  $('tray').addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const { el } = drag;
+    if (!drag.moved) {
+      if (Math.abs(e.clientX - drag.x) < 7) return;
+      drag.moved = true;
+      el.getAnimations().forEach(a => a.cancel());
+      el.classList.add('is-dragging');
+    }
+    const centre = el.offsetLeft + el.offsetWidth / 2 + (e.clientX - drag.x);
+    const others = [...trayEls.values()].filter(t => t !== el);
+    const index = others.filter(t => t.offsetLeft + t.offsetWidth / 2 < centre).length;
+    if (index !== state.selection.indexOf(drag.id)) {
+      const left = el.offsetLeft;
+      state.selection = state.selection.filter(id => id !== drag.id);
+      state.selection.splice(index, 0, drag.id);
+      renderWord();
+      drag.x += el.offsetLeft - left; // its slot moved; keep it under the finger
+      Sound.play('lift');
+      haptic(4);
+    }
+    el.style.translate = `${e.clientX - drag.x}px -6px`;
+  });
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const { el, id, moved } = drag;
+    const from = moved ? el.getBoundingClientRect() : null;
+    drag = null;
+    el.classList.remove('is-dragging');
+    el.style.translate = '';
+    if (moved) slideFrom(el, from);
+    else if (e.type === 'pointerup') removeAt(state.selection.indexOf(id));
+  }
+  $('tray').addEventListener('pointerup', endDrag);
+  $('tray').addEventListener('pointercancel', endDrag);
   $('tray').addEventListener('click', (e) => {
-    const t = e.target.closest('[data-tray]');
-    if (!t) return;
-    state.selection.splice(Number(t.dataset.tray), 1);
-    haptic(6);
-    renderRacks();
-    renderWord();
+    const el = e.target.closest('.tile');
+    if (el && e.detail === 0) removeAt(state.selection.indexOf(el.dataset.tile));
   });
-  $('backspaceBtn').addEventListener('click', () => {
-    if (!state.selection.length) return;
-    state.selection.pop();
-    haptic(6);
-    renderRacks();
-    renderWord();
+
+  // Backspace takes off one letter; keep holding to clear the word.
+  let holdTimer = null;
+  onPress($('backspaceBtn').parentElement, '#backspaceBtn', (el, e) => {
+    removeAt(state.selection.length - 1);
+    clearTimeout(holdTimer);
+    if (e.type === 'pointerdown') holdTimer = setTimeout(clearWord, 420);
   });
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => clearTimeout(holdTimer));
+
+  // Looking at the same letters in a new order is half of finding a word.
+  $('shuffleBtn').addEventListener('click', () => {
+    if (!state.round) return;
+    slideTiles(rackEls, () => {
+      for (const [source, rack] of [['community', $('communityRack')], ['player', $('ownRack')]]) {
+        const old = state.tileOrder[source];
+        let next = old;
+        while (old.length > 1 && next.join() === old.join()) {
+          next = [...old];
+          for (let i = next.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [next[i], next[j]] = [next[j], next[i]];
+          }
+        }
+        state.tileOrder[source] = next;
+        rack.append(...next.map(i => rackEls.get(`${source}-${i}`)));
+      }
+    });
+    Sound.play('shuffle');
+    haptic(8);
+  });
+
   $('rerollBtn').addEventListener('click', () => {
     state.rerollMode = !state.rerollMode;
     haptic(8);
-    renderRacks();
     renderWord();
   });
 
   async function swapTile(dieIndex) {
+    const { roundId } = state.round;
     state.rerollMode = false;
+    renderWord();
     const res = await request('player:reroll', { dieIndex });
+    const r = state.round;
+    if (r?.roundId !== roundId) return; // the round ended meanwhile
     if (!res.ok) {
       toast(res.message || 'Could not swap', 'error');
-      renderRacks();
-      renderWord();
       return;
     }
-    const r = state.round;
     r.dice[dieIndex] = res.newDie;
     r.hasRerolled = true;
     const id = `player-${dieIndex}`;
     state.selection = state.selection.filter(x => x !== id);
-    renderRacks();
-    renderWord();
-    const el = document.querySelector(`[data-tile="${id}"]`);
-    if (el) el.classList.add('flip');
+    renderRound();
+    rackEls.get(id)?.classList.add('flip');
+    Sound.play('deal');
     haptic([10, 30, 10]);
   }
 
-  $('submitBtn').addEventListener('click', submitWord);
+  $('submitBtn').addEventListener('click', () => submitWord());
 
-  async function submitWord() {
-    const r = state.round;
-    if (!r || state.submitting) return;
-    const tileIds = [...state.selection];
+  async function submitWord(tileIds = [...state.selection]) {
+    if (!state.round || state.submitting || state.retry) return;
+    const { roundId } = state.round;
     state.submitting = true;
     renderWord();
-    const res = await request('player:submitWord', { tileIds, roundId: r.roundId });
+    const res = await request('player:submitWord', { tileIds, roundId });
     state.submitting = false;
-    if (state.round !== r) return;
+    // A snapshot may have replaced the round object while we waited.
+    const r = state.round;
+    if (r?.roundId !== roundId) return;
     if (res.ok) {
-      const first = !r.submission;
       r.submission = { word: res.word, score: res.score, breakdown: res.breakdown, tileIds: res.tileIds };
       state.rerollMode = false;
+      Sound.play('lock');
       haptic([10, 40, 20]);
-      toast(first ? `Locked in ${res.word} for ${res.score}. You can still change it.` : `Changed to ${res.word} for ${res.score}`, 'ok');
-      renderRacks();
+    } else if (res.offline) {
+      state.retry = { tileIds }; // sent again as soon as we're back, see enterRound
     } else {
+      Sound.play('nope');
       toast(res.message || 'Could not submit', 'error');
     }
     renderWord();
@@ -1091,23 +1438,42 @@
 
   // Desktop: type letters, Backspace, Enter.
   document.addEventListener('keydown', (e) => {
-    if (state.screen !== 'round' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (state.screen !== 'round' || openSheet || e.metaKey || e.ctrlKey || e.altKey) return;
     if (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
-    if (e.key === 'Backspace') { e.preventDefault(); $('backspaceBtn').click(); return; }
-    if (e.key === 'Enter') { e.preventDefault(); if (!$('submitBtn').disabled) submitWord(); return; }
-    if (e.key === 'Escape') { state.selection = []; renderRacks(); renderWord(); return; }
+    if (e.key === 'Backspace') { e.preventDefault(); removeAt(state.selection.length - 1); return; }
+    if (e.key === 'Enter') {
+      if (e.target.closest?.('button')) return; // a focused button keeps its own Enter
+      e.preventDefault();
+      if (!$('submitBtn').disabled) submitWord();
+      return;
+    }
+    if (e.key === 'Escape') { clearWord(); return; }
     if (!/^[a-z]$/i.test(e.key)) return;
     const letter = e.key.toUpperCase();
-    const sel = new Set(state.selection);
-    const r = state.round;
-    const matches = (die) => String(die.letter).toUpperCase().startsWith(letter);
-    const own = r.dice.map((d, i) => ({ d, id: `player-${i}` }));
-    const table = r.communityDice.map((d, i) => ({ d, id: `community-${i}` }));
+    const free = allTileIds().filter(id => !state.selection.includes(id) && String(dieFor(id).letter).toUpperCase().startsWith(letter));
     // Prefer one of your own letters until the word has one.
-    const order = state.selection.some(id => id.startsWith('player')) ? [...table, ...own] : [...own, ...table];
-    const pick = order.find(t => !sel.has(t.id) && matches(t.d));
-    if (pick) toggleTile(pick.id);
+    const wantOwn = !state.selection.some(id => id.startsWith('player'));
+    const pick = free.find(id => id.startsWith('player') === wantOwn) || free[0];
+    if (pick) toggleTile(pick);
   });
+
+  // A short message in place of "Round 1 of 10", so news about the clock never
+  // covers the letters or the bonus.
+  let noteTimer = null;
+  function note(text) {
+    const el = $('roundLabel');
+    el.textContent = text;
+    el.classList.add('is-note');
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+      clearNote();
+      if (state.round) el.textContent = `Round ${state.round.roundNumber} of ${state.round.totalRounds}`;
+    }, 2600);
+  }
+  function clearNote() {
+    clearTimeout(noteTimer);
+    $('roundLabel').classList.remove('is-note');
+  }
 
   // Smooth local countdown between the server's once-a-second ticks.
   function setTimer(remaining, total) {
@@ -1127,7 +1493,10 @@
         lastWholeSecond = whole;
         $('timerText').textContent = fmtTime(whole);
         $('timer').classList.toggle('is-low', whole <= 10);
-        if (whole === 10 && !state.round?.submission) haptic(20);
+        if (!state.round?.submission) {
+          if (whole === 10) haptic(20);
+          if (whole <= 5 && whole > 0) Sound.play('tick');
+        }
       }
       $('timebarFill').style.transform = `scaleX(${t.total ? Math.min(1, left / t.total) : 0})`;
       $('timebarFill').classList.toggle('is-low', left <= 10);
@@ -1139,7 +1508,7 @@
   // ---------------------------------------------------------------------------
   // Results
   // ---------------------------------------------------------------------------
-  function enterResults(results) {
+  function enterResults(results, fresh) {
     if (!results) return;
     hideCountdown();
     const sameRound = state.results && state.results.roundId === results.roundId;
@@ -1148,12 +1517,70 @@
     state.phase = 'results';
     state.selection = [];
     if (!sameRound) state.openDefs = new Set();
-    renderResults();
     show('results');
-    if (!sameRound) {
-      const mine = results.results.find(r => r.visibleId === state.you?.visibleId);
-      if (mine?.place === 1) haptic([20, 60, 20, 60, 40]);
+    if (fresh && !sameRound) startReveal();
+    renderResults();
+  }
+
+  // Words are revealed last place first, each better one pushing in at the top,
+  // with the winner after a pause. A tap skips to the end. This only decides
+  // how many cards from the top are still hidden, so redrawing is always safe.
+  let unrevealed = 0;
+  let revealTimer = null;
+  function startReveal() {
+    const count = state.results.results.length;
+    if (count > 1 && !reducedMotion() && !document.hidden) {
+      unrevealed = count;
+      revealTimer = setTimeout(revealNext, 250);
+    } else {
+      endReveal();
     }
+  }
+  function revealNext() {
+    const cards = [...$('resultList').children];
+    const card = cards[--unrevealed];
+    if (!card) return endReveal();
+    slideTiles([...cards.slice(unrevealed + 1).entries()], () => { card.hidden = false; });
+    card.classList.add('is-new');
+    countUp(card.querySelector('.result-score'));
+    if (!unrevealed) return endReveal();
+    Sound.play('place', cards.length - unrevealed);
+    haptic(8);
+    const step = Math.min(600, 2400 / cards.length);
+    revealTimer = setTimeout(revealNext, unrevealed === 1 ? step + 350 : step);
+  }
+  function stopReveal() {
+    clearTimeout(revealTimer);
+    unrevealed = 0;
+  }
+  function endReveal() {
+    stopReveal();
+    const { results } = state.results;
+    const won = results.length > 1 && results.find(r => r.visibleId === state.you?.visibleId)?.place === 1;
+    Sound.play(won ? 'win' : 'reveal');
+    if (won) haptic([20, 60, 20, 60, 40]);
+    renderResultsHead();
+    renderResultsFooter();
+    $('resultsTitle').animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], reducedMotion() ? 0 : 250);
+  }
+  function skipReveal() {
+    if (!unrevealed) return;
+    endReveal();
+    renderResultList();
+  }
+  $('screen-results').querySelector('.scroll').addEventListener('click', skipReveal);
+  $('skipBtn').addEventListener('click', skipReveal);
+
+  function countUp(el) {
+    if (!el) return;
+    const text = el.textContent;
+    const start = performance.now();
+    const tick = (now) => {
+      const k = Math.min(1, Math.max(0, now - start) / 450);
+      el.textContent = k < 1 ? Math.round(Number(text) * (1 - (1 - k) ** 2)) : text;
+      if (k < 1 && el.isConnected) requestAnimationFrame(tick);
+    };
+    tick(start);
   }
 
   function miniTiles(tiles, word) {
@@ -1163,22 +1590,39 @@
     return `<span class="word-plain">${esc(word || '')}</span>`;
   }
 
+  const ordinal = (n) => `${n}${[11, 12, 13].includes(n % 100) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th')}`;
+  // The first thing everyone wants to know: how did I do?
+  function resultHeadline(res) {
+    const mine = res.results.find(r => r.visibleId === state.you?.visibleId);
+    if (!mine || res.results.length < 2) return `Round ${res.roundNumber} results`;
+    if (!mine.place) return 'No word this round';
+    const tied = res.results.filter(r => r.place === mine.place).length > 1;
+    if (mine.place === 1 && !tied) return `You won the round! +${fmtPts(mine.pointsEarned)}`;
+    return `${tied ? 'You tied for' : 'You came'} ${ordinal(mine.place)} · +${fmtPts(mine.pointsEarned)}`;
+  }
+
+  function renderResultsHead() {
+    const res = state.results;
+    $('screen-results').classList.toggle('is-revealing', unrevealed > 0);
+    $('resultsTitle').textContent = unrevealed ? 'The words are in…' : resultHeadline(res);
+    $('resultsSub').textContent = res.isLastRound ? 'Last round' : `Round ${res.roundNumber} of ${res.totalRounds}`;
+  }
+
   function renderResults() {
     const res = state.results;
-    $('resultsTitle').textContent = res.isLastRound ? 'Last round results' : `Round ${res.roundNumber} results`;
-    $('resultsSub').textContent = `Round ${res.roundNumber} of ${res.totalRounds}`;
+    renderResultsHead();
 
     const mod = res.modifier;
     const modLetter = mod ? res.communityDice?.[mod.dieIndex]?.letter : '';
     const desc = Scoring.describeModifier(mod, modLetter);
     $('resultsHand').innerHTML = `
       <div class="hand-tiles">${(res.communityDice || []).map((d, i) => `<span class="wt ${mod && i === mod.dieIndex ? 'wt-mod' : ''}" ${mod && i === mod.dieIndex ? `style="--mod:${esc(mod.color)}"` : ''}>${esc(d.letter)}<sub>${d.points}</sub></span>`).join('')}</div>
-      ${desc ? `<div class="hand-mod"><span class="modifier-badge sm" style="--mod:${esc(mod.color)}">${esc(mod.shortName)}</span> ${esc(desc.condition)}: ${esc(desc.effect)}</div>` : ''}`;
+      ${desc ? `<div class="hand-mod"><span class="modifier-badge sm" style="${modStyle(mod)}">${esc(Scoring.modifierBadge(mod))}</span> ${esc(desc.condition)}${mod.multiplier > 1 ? `: ${esc(desc.effect)}` : ''}</div>` : ''}`;
 
     renderResultList();
     renderFunFact();
     renderStandings($('standings'), res.standings, true);
-    $('standingsNote').textContent = 'avg = share of best possible word';
+    $('standingsNote').textContent = 'total points';
     renderResultsFooter();
   }
 
@@ -1186,41 +1630,31 @@
     const res = state.results;
     if (!res) return;
     const defs = new Map((res.definitions || []).map(d => [d.visibleId, d]));
-    $('resultList').innerHTML = res.results.map(r => {
+    $('resultList').innerHTML = res.results.map((r, i) => {
       const isMe = r.visibleId === state.you?.visibleId;
       const p = { name: r.name, isBot: r.isBot, colorIndex: r.colorIndex };
-      let optimal = '';
-      if (r.bestWord) {
-        if (r.bestPercent === 100) optimal = '<div class="opt opt-perfect">💯 Best possible word</div>';
-        else {
-          optimal = `<div class="opt">
-            <div class="opt-bar"><i style="width:${r.bestPercent || 0}%"></i></div>
-            <span>${r.bestPercent ?? 0}% of best · <b>${esc(r.bestWord)}</b> ${r.bestScore}</span></div>`;
-        }
-      }
+      const best = !r.bestWord ? ''
+        : !r.word ? `Best was <b>${esc(r.bestWord)}</b> ${r.bestScore}`
+          : r.bestPercent === 100 ? '<span class="opt-perfect">💯 Best possible word</span>'
+            : `<i class="opt-bar"><i style="width:${r.bestPercent || 0}%"></i></i><span>${r.bestPercent ?? 0}% of best · <b>${esc(r.bestWord)}</b> ${r.bestScore}</span>`;
       const def = defs.get(r.visibleId);
-      const hasDefs = r.word || r.bestWord;
-      let defHtml = '';
-      if (hasDefs) {
-        if (!def) defHtml = '<div class="def-loading">Looking up definitions…</div>';
-        else {
-          const parts = [];
-          if (def.submittedDef && r.word) parts.push(`<div><b>${esc(r.word)}</b> ${esc(def.submittedDef)}</div>`);
-          if (def.optimalDef && r.bestWord && r.bestWord !== r.word) parts.push(`<div><b>${esc(r.bestWord)}</b> ${esc(def.optimalDef)}</div>`);
-          if (def.sentence) parts.push(`<div class="def-sentence">${md(def.sentence)}</div>`);
-          defHtml = parts.join('');
-        }
+      let defHtml = '<div class="def-loading">Looking up definitions…</div>';
+      if (def) {
+        const parts = [];
+        if (def.submittedDef && r.word) parts.push(`<div><b>${esc(r.word)}</b> ${esc(def.submittedDef)}</div>`);
+        if (def.optimalDef && r.bestWord && r.bestWord !== r.word) parts.push(`<div><b>${esc(r.bestWord)}</b> ${esc(def.optimalDef)}</div>`);
+        if (def.sentence) parts.push(`<div class="def-sentence">${md(def.sentence)}</div>`);
+        defHtml = parts.join('');
       }
       return `
-        <li class="result ${r.place === 1 ? 'is-first' : ''} ${isMe ? 'is-me' : ''}">
+        <li class="result ${r.place === 1 ? 'is-first' : ''} ${isMe ? 'is-me' : ''}" ${i < unrevealed ? 'hidden' : ''}>
           <div class="result-place">${medal(r.place)}</div>
           <div class="result-main">
             <div class="result-who">${avatar(p, 'avatar-sm')}<span class="result-name">${esc(displayName(p))}${isMe ? ' <span class="you">(you)</span>' : ''}</span>
-              <span class="result-earned">${r.pointsEarned ? `+${fmtPts(r.pointsEarned)}` : ''}</span></div>
-            <div class="result-word">${r.word ? miniTiles(r.tiles, r.word) : '<span class="no-word">No word</span>'}${r.word ? `<span class="result-score">${r.score}</span>` : ''}</div>
+              ${r.word ? `<span class="result-earned">+${fmtPts(r.pointsEarned)} <small>to total</small></span>` : '<span class="no-word">No word</span>'}</div>
+            ${r.word ? `<div class="result-word">${miniTiles(r.tiles, r.word)}<span class="result-score">${r.score}</span></div>` : ''}
             ${r.autoSubmitted ? '<div class="auto-note">⏱ Counted at the buzzer</div>' : ''}
-            ${optimal}
-            ${hasDefs ? `<details class="result-def" data-def="${esc(r.visibleId)}" ${state.openDefs.has(r.visibleId) ? 'open' : ''}><summary>Definitions</summary>${defHtml}</details>` : ''}
+            ${best ? `<details class="result-def" data-def="${esc(r.visibleId)}" ${state.openDefs.has(r.visibleId) ? 'open' : ''}><summary aria-label="Definitions">${best}</summary>${defHtml}</details>` : ''}
           </div>
         </li>`;
     }).join('');
@@ -1269,22 +1703,62 @@
           <span class="standing-rank">${s.rank}</span>
           ${avatar(s, 'avatar-sm')}
           <span class="standing-name">${esc(displayName(s))}${isMe ? ' <span class="you">(you)</span>' : ''}${move}</span>
-          <span class="standing-avg" title="Average share of the best possible word">${typeof s.avgOptimal === 'number' ? `${s.avgOptimal}% avg` : ''}</span>
+          <span class="standing-avg" title="Average share of the best possible word">${typeof s.avgOptimal === 'number' ? `avg ${s.avgOptimal}% of best` : ''}</span>
           <span class="standing-pts">${fmtPts(s.totalPoints)}</span>
         </li>`;
     }).join('');
   }
 
+  // Everyone but the host can say they're ready. Once they all are, the server
+  // moves on by itself after a few seconds, or as soon as the host taps.
+  let autoNextAt = null;
+  let autoNextTick = null;
+  function setAutoNext(ms) {
+    autoNextAt = typeof ms === 'number' ? performance.now() + ms : null;
+    clearInterval(autoNextTick);
+    if (autoNextAt) autoNextTick = setInterval(renderResultsFooter, 500);
+  }
+
   function renderResultsFooter() {
     const res = state.results;
-    if (!res) return;
+    if (!res || !state.lobby) { clearInterval(autoNextTick); return; }
     const host = isHost();
-    $('nextBtn').hidden = !host;
-    $('nextBtn').disabled = false;
-    $('nextBtn').textContent = res.isLastRound ? '🏆 See final results' : `Start round ${res.roundNumber + 1}`;
-    $('resultsWait').hidden = host;
-    $('resultsWait').innerHTML = hostWaitHTML(res.isLastRound ? 'show the final results' : `start round ${res.roundNumber + 1}`);
+    const next = res.isLastRound ? 'final results' : `round ${res.roundNumber + 1}`;
+    const secs = autoNextAt ? Math.max(1, Math.ceil((autoNextAt - performance.now()) / 1000)) : null;
+    const guests = state.lobby.players.filter(p => !p.isBot && p.visibleId !== state.lobby.hostId && p.connection === 'online');
+    const ready = guests.filter(p => p.ready).length;
+    const iAmReady = !!me()?.ready;
+
+    // Until the winner is up, the button is only "Skip": it sits where Submit
+    // just was, and a double tap there mustn't start the next round.
+    $('skipBtn').hidden = !unrevealed;
+    $('nextBtn').hidden = !host || unrevealed > 0;
+    $('nextBtn').textContent = res.isLastRound ? '🏆 See final results' : `Start ${next}`;
+    $('readyBtn').hidden = host || unrevealed > 0;
+    $('readyBtn').textContent = iAmReady ? '✓ Ready' : `Ready for ${next}`;
+    $('readyBtn').classList.toggle('is-locked', iAmReady);
+    $('readyBtn').setAttribute('aria-pressed', String(iAmReady));
+
+    const count = ready ? `${ready} of ${guests.length} ready` : '';
+    let status = '';
+    if (secs) status = `Everyone's ready. ${res.isLastRound ? 'Final results' : `Round ${res.roundNumber + 1}`} in ${secs}…`;
+    else if (host) status = count;
+    else if (hostPlayer()?.connection !== 'online') status = hostWaitHTML('');
+    else if (iAmReady) status = guests.length > 1 && ready < guests.length ? count : `Waiting for <b>${esc(displayName(hostPlayer()))}</b>`;
+    $('readyStatus').hidden = !status;
+    $('readyStatus').innerHTML = status;
   }
+
+  $('readyBtn').addEventListener('click', async () => {
+    const mine = me();
+    if (!state.results || !mine) return;
+    mine.ready = !mine.ready; // show it now; the server's list confirms it
+    haptic(10);
+    if (mine.ready) Sound.play('lock');
+    renderResultsFooter();
+    const res = await request('player:ready', { ready: mine.ready, roundId: state.results.roundId });
+    if (res.offline) toast(res.message, 'error');
+  });
 
   $('nextBtn').addEventListener('click', async () => {
     const res = state.results;
@@ -1307,19 +1781,31 @@
     state.results = null;
     state.round = null;
     state.phase = 'final';
-    renderFinal();
-    show('final');
     const key = `${state.lobby?.code}:${final.roundHistory?.length}:${final.standings?.map(s => s.totalPoints).join(',')}`;
-    if (state.confettiFor !== key) {
-      state.confettiFor = key;
-      confetti();
-      if (final.winners?.some(w => w.visibleId === state.you?.visibleId)) haptic([30, 60, 30, 60, 80]);
+    const first = state.confettiFor !== key;
+    state.confettiFor = key;
+    // The podium fills from third place up (app.css has the matching delays).
+    const build = first && final.standings.length > 1 && !reducedMotion();
+    $('screen-final').classList.toggle('is-new', build);
+    show('final');
+    renderFinal();
+    if (first) {
+      setTimeout(() => {
+        if (state.phase !== 'final') return;
+        confetti();
+        Sound.play('win');
+        if (final.winners?.some(w => w.visibleId === state.you?.visibleId)) haptic([30, 60, 30, 60, 80]);
+      }, build ? 1300 : 0);
     }
   }
 
   function renderFinal() {
     const f = state.final;
     $('finalSub').textContent = `${plural(f.totalRounds, 'round')} · ${plural(f.standings.length, 'player')}`;
+    const mine = f.standings.find(s => s.visibleId === state.you?.visibleId);
+    $('finalTitle').textContent = !mine || f.standings.length < 2 ? 'Final results'
+      : f.winners.some(w => w.visibleId === mine.visibleId) ? (f.winners.length > 1 ? 'You tied for the win!' : 'You won!')
+        : `You came ${ordinal(mine.rank)} of ${f.standings.length}`;
 
     // Podium: up to three places, winner in the middle.
     const top = f.standings.slice(0, 3);
@@ -1362,7 +1848,7 @@
           <summary><span class="h-num">R${round.roundNumber}</span><span class="h-win">${winner?.word ? `${esc(winner.word)} <span class="muted">· ${esc(displayName(winner))} · ${winner.score}</span>` : '<span class="muted">No words</span>'}</span></summary>
           <div class="h-body">
             <div class="hand-tiles sm">${(round.communityDice || []).map((l, i) => `<span class="wt ${mod && i === mod.dieIndex ? 'wt-mod' : ''}" ${mod && i === mod.dieIndex ? `style="--mod:${esc(mod.color)}"` : ''}>${esc(l)}</span>`).join('')}</div>
-            ${desc ? `<div class="hand-mod small"><span class="modifier-badge sm" style="--mod:${esc(mod.color)}">${esc(mod.shortName)}</span> ${esc(desc.condition)}: ${esc(desc.effect)}</div>` : ''}
+            ${desc ? `<div class="hand-mod small"><span class="modifier-badge sm" style="${modStyle(mod)}">${esc(Scoring.modifierBadge(mod))}</span> ${esc(desc.condition)}${mod.multiplier > 1 ? `: ${esc(desc.effect)}` : ''}</div>` : ''}
             <ol class="h-rows">${sorted.map(r => `
               <li><span class="h-place">${medal(r.place)}</span><span class="h-name">${esc(displayName(r))}</span>
                 <span class="h-word">${r.word ? esc(r.word) : '<span class="muted">—</span>'}</span>
@@ -1424,6 +1910,7 @@
     const items = [];
     if (inGame) items.push(['share', '📨', 'Invite friends']);
     items.push(['rules', '📖', 'How to play']);
+    items.push(['sound', Sound.enabled ? '🔊' : '🔇', `Sound: ${Sound.enabled ? 'on' : 'off'}`]);
     if (inGame) items.push(['reconnect', '🔄', 'Connection trouble? Refresh']);
     if (host && playing) items.push(['end', '⏹', 'End game for everyone', 'danger']);
     if (inGame) items.push(['leave', '🚪', 'Leave game', 'danger']);
@@ -1431,26 +1918,46 @@
       `<button class="menu-item ${cls || ''}" data-menu="${id}"><span>${icon}</span>${esc(label)}</button>`).join('');
   }
 
+  // Leaving works at once, whatever the connection is doing: if the server
+  // didn't hear it, it's told again when we reconnect.
+  let leaving = null;
+  function sendLeave() {
+    const seat = leaving;
+    if (!seat || !socket.connected) return;
+    socket.timeout(3000).emit('lobby:leave', seat, (err) => {
+      if (!err && leaving === seat) leaving = null;
+      else if (err) reconnect();
+    });
+  }
+
   $('menuItems').addEventListener('click', async (e) => {
     const item = e.target.closest('[data-menu]');
     if (!item) return;
     const action = item.dataset.menu;
     if (action === 'rules') { openSheetNamed('rules'); return; }
+    if (action === 'sound') {
+      Sound.enabled = !Sound.enabled;
+      Sound.play('lock');
+      renderMenu();
+      return;
+    }
     closeSheets();
     if (action === 'share') shareInvite();
     if (action === 'reconnect') {
-      socket.disconnect();
-      socket.connect();
+      reconnect();
       toast('Refreshing connection…');
     }
     if (action === 'end') {
-      if (!confirm('End the game for everyone and go back to the lobby?')) return;
+      if (!await askConfirm('End the game for everyone?', 'Scores are lost and everyone goes back to the lobby.', 'End game')) return;
       const res = await request('game:endEarly');
       if (!res.ok && res.message) toast(res.message, 'error');
     }
     if (action === 'leave') {
-      if (!confirm(state.lobby?.status === 'playing' ? 'Leave this game? Your score will be lost.' : 'Leave this game?')) return;
-      await request('lobby:leave', {}, 3000);
+      const cost = state.lobby?.status === 'playing' ? 'Your score is lost if you leave.' : 'You can come back with the invite link.';
+      if (!await askConfirm('Leave this game?', cost, 'Leave')) return;
+      const s = state.session;
+      leaving = s && { code: s.lobbyCode, existingId: s.visibleId, token: s.token };
+      sendLeave();
       clearSession();
       setUrl(null);
       enterHome();

@@ -196,6 +196,13 @@
     return tiles;
   }
 
+  // What a modifier is worth, for its badge: "×3", "+4", "×2 +3". The badge
+  // shows the reward because codes for the condition ("-2", "BAL") read as
+  // something else; the condition is spelled out next to it.
+  function modifierBadge(modifier) {
+    return modifier ? effectText(modifier.multiplier || 1, modifier.bonus || 0) : '';
+  }
+
   // Plain-language explanation of a modifier on a given letter, for players.
   // (The modifier's own `desc` is kept verbatim for the bot prompt.)
   // Returns { condition, effect }: "Use R as the first letter" / "R scores ×2".
@@ -240,5 +247,5 @@
     }
   }
 
-  return { scoreTiles, breakdownText, tilesFromIds, describeModifier, isVowelChar };
+  return { scoreTiles, breakdownText, tilesFromIds, describeModifier, modifierBadge, isVowelChar };
 });

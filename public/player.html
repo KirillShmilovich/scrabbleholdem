@@ -20,9 +20,8 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="preload" href="/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/css/app.css">
 </head>
 <body>
@@ -52,16 +51,20 @@
         <div class="logo-tiles" aria-hidden="true"><span data-p="2">H</span><span data-p="1">O</span><span data-p="1">L</span><span data-p="2">D</span></div>
         <h1 class="wordmark">Scrabble <em>Hold'em</em></h1>
       </a>
+      <p class="tagline">Five letters on the table, three in your hand.<br>Best word before time runs out wins.</p>
 
       <div class="card home-card" id="homeNotice" hidden></div>
 
       <div class="card home-card" id="joinPreview" hidden></div>
 
       <form class="card home-card" id="homeForm" autocomplete="off">
-        <label class="field">
-          <span class="field-label">Your name</span>
-          <input id="nameInput" class="input" maxlength="20" placeholder="Type a name" autocapitalize="words" enterkeyhint="go" required>
-        </label>
+        <div class="field">
+          <label class="field-label" for="nameInput">Your name</label>
+          <div class="name-row">
+            <input id="nameInput" class="input" maxlength="20" autocapitalize="words" enterkeyhint="go">
+            <button type="button" class="icon-btn name-dice" id="nameDice" aria-label="Suggest another name">🎲</button>
+          </div>
+        </div>
 
         <div class="home-actions" id="homeCreate">
           <button type="submit" class="btn btn-primary btn-block" id="createBtn" data-action="create">Create a game</button>
@@ -145,10 +148,10 @@
   <section class="screen screen-round" id="screen-round" hidden>
     <header class="topbar topbar-round">
       <div class="round-meta">
-        <div class="round-label" id="roundLabel">Round 1 of 10</div>
+        <h1 class="round-label" id="roundLabel" aria-live="polite">Round 1 of 10</h1>
         <div class="avatars-mini" id="roundPlayers"></div>
       </div>
-      <div class="timer" id="timer" aria-label="Time left"><span id="timerText">1:15</span></div>
+      <div class="timer" id="timer" role="timer" aria-label="Time left"><span id="timerText">1:15</span></div>
       <button class="icon-btn" data-open="menu" aria-label="Menu">•••</button>
     </header>
     <div class="timebar" aria-hidden="true"><div class="timebar-fill" id="timebarFill"></div></div>
@@ -163,7 +166,10 @@
       </div>
 
       <div class="rack-block">
-        <div class="rack-label">Table letters</div>
+        <div class="rack-label">
+          <span>Table letters</span>
+          <button class="reroll-btn" id="shuffleBtn" type="button">⇄ Shuffle</button>
+        </div>
         <div class="rack rack-community" id="communityRack"></div>
       </div>
 
@@ -176,9 +182,9 @@
       </div>
 
       <div class="word-zone">
-        <div class="tray" id="tray" aria-live="polite"></div>
+        <div class="tray" id="tray"><span class="tray-hint" id="trayHint"></span></div>
         <div class="word-status">
-          <span class="chip" id="wordChip"></span>
+          <span class="chip" id="wordChip" role="status"></span>
           <span class="score" id="scoreValue">0</span>
         </div>
         <div class="mod-status" id="modStatus"></div>
@@ -195,7 +201,7 @@
   <section class="screen screen-results" id="screen-results" hidden>
     <header class="topbar">
       <div class="topbar-title">
-        <div class="topbar-name" id="resultsTitle">Round 1 results</div>
+        <h1 class="topbar-name" id="resultsTitle">Round 1 results</h1>
         <div class="topbar-sub" id="resultsSub"></div>
       </div>
       <button class="icon-btn" data-open="menu" aria-label="Menu">•••</button>
@@ -214,15 +220,17 @@
     </div>
 
     <footer class="actionbar">
+      <p class="ready-status" id="readyStatus" role="status" hidden></p>
+      <button class="btn btn-secondary btn-block" id="skipBtn" hidden>Skip</button>
       <button class="btn btn-primary btn-block" id="nextBtn">Next round</button>
-      <p class="actionbar-wait" id="resultsWait" hidden></p>
+      <button class="btn btn-primary btn-block" id="readyBtn" hidden>Ready</button>
     </footer>
   </section>
 
   <!-- Game over -->
   <section class="screen screen-final" id="screen-final" hidden>
     <header class="topbar">
-      <div class="topbar-title"><div class="topbar-name">Final results</div><div class="topbar-sub" id="finalSub"></div></div>
+      <div class="topbar-title"><h1 class="topbar-name" id="finalTitle">Final results</h1><div class="topbar-sub" id="finalSub"></div></div>
       <button class="icon-btn" data-open="menu" aria-label="Menu">•••</button>
     </header>
     <div class="scroll">
@@ -249,22 +257,42 @@
     <div class="countdown-sub" id="countdownSub"></div>
   </div>
 
+  <div class="round-card" id="roundCard" aria-hidden="true" hidden></div>
+
   <!-- Bottom sheets -->
   <div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
 
-  <div class="sheet" id="sheet-menu" role="dialog" aria-label="Menu" hidden>
+  <div class="sheet" tabindex="-1" id="sheet-menu" role="dialog" aria-label="Menu" hidden>
     <div class="sheet-grip"></div>
     <div class="sheet-head"><div class="h2">Game <span id="menuCode"></span></div></div>
     <div class="menu" id="menuItems"></div>
   </div>
 
-  <div class="sheet" id="sheet-bots" role="dialog" aria-label="Add a bot" hidden>
+  <div class="sheet" tabindex="-1" id="sheet-rename" role="dialog" aria-label="Change your name" hidden>
+    <div class="sheet-grip"></div>
+    <form class="rename" id="renameForm" autocomplete="off">
+      <label class="h2" for="renameInput">Your name</label>
+      <input id="renameInput" class="input" maxlength="20" autocapitalize="words" enterkeyhint="done">
+      <button class="btn btn-primary btn-block">Save</button>
+    </form>
+  </div>
+
+  <div class="sheet" tabindex="-1" id="sheet-confirm" role="alertdialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody" hidden>
+    <div class="sheet-grip"></div>
+    <div class="sheet-head"><div class="h2" id="confirmTitle"></div><p class="muted" id="confirmBody"></p></div>
+    <div class="confirm-actions">
+      <button class="btn btn-secondary" id="confirmNo">Cancel</button>
+      <button class="btn btn-danger" id="confirmYes"></button>
+    </div>
+  </div>
+
+  <div class="sheet" tabindex="-1" id="sheet-bots" role="dialog" aria-label="Add a bot" hidden>
     <div class="sheet-grip"></div>
     <div class="sheet-head"><div class="h2">Add a bot</div><p class="muted small">Bots play every round with an AI model. Stronger bots find better words.</p></div>
     <div class="bot-levels" id="botLevels"></div>
   </div>
 
-  <div class="sheet sheet-tall" id="sheet-rules" role="dialog" aria-label="How to play" hidden>
+  <div class="sheet sheet-tall" tabindex="-1" id="sheet-rules" role="dialog" aria-label="How to play" hidden>
     <div class="sheet-grip"></div>
     <div class="sheet-head"><div class="h2">How to play</div></div>
     <div class="rules">
@@ -299,6 +327,7 @@
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="/js/scoring.js"></script>
+  <script src="/js/sound.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>

@@ -54,35 +54,39 @@ app.use(express.static(path.join(__dirname, 'public'), { index: false, extension
 app.use(express.json());
 
 // Word list for instant client-side validation while a player builds a word.
-// About 2 MB raw: compressed once at startup (Brotli ~0.5 MB, gzip ~0.7 MB)
-// rather than per request, which matters on a small instance.
+// About 2 MB raw: compressed once (Brotli ~0.5 MB, gzip ~0.7 MB) rather than
+// per request. That takes ~3s on Render's free instance, so it runs in the
+// background after startup instead of adding to every cold start.
 const dictionaryFile = (() => {
   const zlib = require('zlib');
+  const { promisify } = require('util');
   const raw = fs.readFileSync(Words.WORDS_PATH);
+  const once = (compress) => { let job = null; return () => (job ||= compress()); };
   return {
     raw,
-    br: zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } }),
-    gzip: zlib.gzipSync(raw, { level: 9 }),
+    br: once(() => promisify(zlib.brotliCompress)(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } })),
+    gzip: once(() => promisify(zlib.gzip)(raw, { level: 9 })),
     etag: `"dict-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`,
   };
 })();
 
-app.get('/api/dictionary', (req, res) => {
+app.get('/api/dictionary', async (req, res) => {
   res.set('Cache-Control', 'public, max-age=86400');
   res.set('ETag', dictionaryFile.etag);
   res.set('Vary', 'Accept-Encoding');
   res.type('text/plain');
   if (req.headers['if-none-match'] === dictionaryFile.etag) return res.status(304).end();
   const accepts = String(req.headers['accept-encoding'] || '');
-  if (/\bbr\b/.test(accepts)) {
-    res.set('Content-Encoding', 'br');
-    return res.send(dictionaryFile.br);
+  const encoding = /\bbr\b/.test(accepts) ? 'br' : /\bgzip\b/.test(accepts) ? 'gzip' : null;
+  if (!encoding) return res.send(dictionaryFile.raw);
+  try {
+    const body = await dictionaryFile[encoding]();
+    res.set('Content-Encoding', encoding);
+    res.send(body);
+  } catch (err) {
+    console.error('Dictionary compression failed:', err);
+    res.send(dictionaryFile.raw);
   }
-  if (/\bgzip\b/.test(accepts)) {
-    res.set('Content-Encoding', 'gzip');
-    return res.send(dictionaryFile.gzip);
-  }
-  res.send(dictionaryFile.raw);
 });
 
 // Bot difficulty levels for the add-bot menu: just names on a weakest-to-
@@ -419,13 +423,18 @@ const AWAY_MS = 45 * 1000;
 // patiently in the lobby.
 const HOST_HANDOFF_PLAYING_MS = 20 * 1000;
 const HOST_HANDOFF_IDLE_MS = 60 * 1000;
-// Offline players are dropped from a lobby that isn't mid-game after this long.
-// Mid-game nobody is dropped: they can come back at any point.
-const IDLE_REMOVE_MS = 3 * 60 * 1000;
-// Lobbies with nobody connected are deleted after this long.
-const EMPTY_LOBBY_MS = 15 * 60 * 1000;
+// Offline players are dropped from a lobby that isn't mid-game after this long,
+// if someone else is there to see them. Mid-game nobody is dropped: they can
+// come back at any point.
+const IDLE_REMOVE_MS = 10 * 60 * 1000;
+// Lobbies with nobody connected are deleted after this long. Generous, because
+// a host who has just created one is often off in a chat app sending the link.
+const EMPTY_LOBBY_MS = 30 * 60 * 1000;
 // Delay between the host pressing Start and round 1 (the 3-2-1 countdown).
 const COUNTDOWN_MS = 3500;
+// Once everyone but the host is ready for the next round, it starts by itself
+// after this long, so a host who has put their phone down doesn't stall the game.
+const AUTO_NEXT_MS = 10 * 1000;
 // Colours for player avatars on the client, assigned in join order.
 const AVATAR_COLORS = 12;
 
@@ -470,7 +479,7 @@ function isAway(lobby, player, now = Date.now()) {
   return !isConnected(lobby, player) && (!player.disconnectedAt || now - player.disconnectedAt > AWAY_MS);
 }
 
-function createPlayer(lobby, { name, isBot = false, botLevel = null, botRetries = null }) {
+function createPlayer(lobby, { name, isBot = false, botLevel = null }) {
   const visibleId = isBot ? 'bot_' + crypto.randomBytes(4).toString('hex') : generatePlayerId();
   const player = {
     visibleId,
@@ -484,7 +493,6 @@ function createPlayer(lobby, { name, isBot = false, botLevel = null, botRetries 
     isHost: false,
     isBot,
     botLevel,
-    botRetries,
     hasRerolled: false,
     disconnectedAt: null,
     joinedAt: Date.now(),
@@ -528,6 +536,9 @@ function createLobby(hostSocketId, hostName) {
     timerInterval: null,
     revealed: false,
     reveal: null, // current round's results, kept up to date as flavour text arrives
+    ready: new Set(), // visibleIds ready to move on from the results
+    autoNextAt: null, // when the next round starts by itself, once all are ready
+    autoNextTimer: null,
     roundHistory: [],
     finalResults: null,
     emptySince: null,
@@ -545,6 +556,7 @@ function createLobby(hostSocketId, hostName) {
 
 function deleteLobby(lobby, reason) {
   stopTimer(lobby);
+  cancelAutoNext(lobby);
   lobby.roundId++; // abandon in-flight bot and flavour work
   for (const [id, image] of images) {
     if (image.lobbyCode === lobby.code) images.delete(id);
@@ -574,7 +586,9 @@ function removePlayer(lobby, visibleId, reason) {
   lobby.players.delete(visibleId);
   lobby.sockets.delete(visibleId);
   lobby.playerSubmissions.delete(visibleId);
+  lobby.playerDrafts.delete(visibleId);
   lobby.playerBestWords.delete(visibleId);
+  lobby.ready.delete(visibleId);
   console.log(`Removed ${player.name} from lobby ${lobby.code} (${reason})`);
 
   if (humanPlayers(lobby).length === 0) {
@@ -636,6 +650,7 @@ function publicPlayer(lobby, p, now = Date.now()) {
     botLevelName: level ? level.name : null,
     botEmoji: level ? level.emoji : null,
     hasSubmitted: lobby.playerSubmissions.has(p.visibleId),
+    ready: lobby.ready.has(p.visibleId),
     connection: connectionLabel(lobby, p, now),
   };
 }
@@ -645,13 +660,65 @@ function publicPlayers(lobby) {
   return Array.from(lobby.players.values()).map(p => publicPlayer(lobby, p, now));
 }
 
+// Who is here, what they're doing and who the host is. Any of those can decide
+// whether everyone is ready to move on, so that is re-checked first.
 function broadcastPlayerList(lobby) {
+  updateAutoNext(lobby);
   broadcastToLobby(lobby, 'lobby:playersUpdated', {
     players: publicPlayers(lobby),
     settings: lobby.settings,
     status: lobby.status,
     hostId: lobby.hostId,
+    autoNextMs: autoNextMs(lobby),
   });
+}
+
+function autoNextMs(lobby) {
+  return lobby.autoNextAt ? Math.max(0, lobby.autoNextAt - Date.now()) : null;
+}
+
+function cancelAutoNext(lobby) {
+  clearTimeout(lobby.autoNextTimer);
+  lobby.autoNextTimer = null;
+  lobby.autoNextAt = null;
+}
+
+// Start or stop the countdown to the next round. It runs while results are up
+// and every connected player other than the host has said they're ready.
+function updateAutoNext(lobby) {
+  const guests = humanPlayers(lobby).filter(p => p.visibleId !== lobby.hostId && isConnected(lobby, p));
+  const allReady = lobby.status === 'playing' && lobby.revealed
+    && guests.length > 0 && guests.every(p => lobby.ready.has(p.visibleId));
+  if (!allReady) {
+    cancelAutoNext(lobby);
+  } else if (!lobby.autoNextTimer) {
+    lobby.autoNextAt = Date.now() + AUTO_NEXT_MS;
+    lobby.autoNextTimer = setTimeout(() => {
+      try {
+        console.log(`Everyone ready in lobby ${lobby.code}, moving on`);
+        moveOn(lobby);
+      } catch (err) {
+        console.error(`Auto-start failed in lobby ${lobby.code}:`, err);
+      }
+    }, AUTO_NEXT_MS);
+  }
+}
+
+// From a round's results to the next round, or to the final standings.
+function moveOn(lobby) {
+  if (lobby.status !== 'playing' || !lobby.revealed) return false;
+  if (lobby.roundNumber < lobby.settings.totalRounds) startNewRound(lobby);
+  else finishGame(lobby);
+  return true;
+}
+
+function finishGame(lobby) {
+  lobby.ready.clear();
+  lobby.status = 'finished';
+  lobby.finalResults = buildFinalResults(lobby);
+  broadcastToLobby(lobby, 'game:finalResults', lobby.finalResults);
+  broadcastPlayerList(lobby);
+  console.log(`Game finished in lobby ${lobby.code}. Winner: ${lobby.finalResults.winners.map(w => w.name).join(' & ')}`);
 }
 
 // One player's view of the round in progress.
@@ -659,6 +726,8 @@ function roundStateFor(lobby, visibleId) {
   const player = lobby.players.get(visibleId);
   const submission = lobby.playerSubmissions.get(visibleId);
   return {
+    // The word being spelled, so a phone that reloads mid-word gets it back.
+    draft: submission ? null : lobby.playerDrafts.get(visibleId) || null,
     roundId: lobby.roundId,
     roundNumber: lobby.roundNumber,
     totalRounds: lobby.settings.totalRounds,
@@ -703,6 +772,7 @@ function buildSnapshot(lobby, visibleId) {
     countdownMs: phase === 'countdown' ? Math.max(0, lobby.countdownEndsAt - Date.now()) : null,
     round: phase === 'round' ? roundStateFor(lobby, visibleId) : null,
     results: phase === 'results' ? lobby.reveal : null,
+    autoNextMs: autoNextMs(lobby),
     final: phase === 'final' ? lobby.finalResults : null,
   };
 }
@@ -723,6 +793,8 @@ function sendSnapshotToAll(lobby) {
 
 function resetGame(lobby) {
   stopTimer(lobby);
+  cancelAutoNext(lobby);
+  lobby.ready.clear();
   lobby.status = 'waiting';
   lobby.roundNumber = 0;
   lobby.roundId++; // abandon any bot work still in flight for the old round
@@ -754,6 +826,8 @@ function dealPlayer(lobby, player) {
 }
 
 function startNewRound(lobby) {
+  cancelAutoNext(lobby);
+  lobby.ready.clear();
   lobby.roundNumber++;
   lobby.roundId++;
   lobby.communityDice = rollCommunityDice(lobby);
@@ -770,6 +844,7 @@ function startNewRound(lobby) {
     if (player.isBot) scheduleBotSubmission(lobby, player);
   });
 
+  broadcastPlayerList(lobby); // nobody has submitted yet
   for (const visibleId of lobby.sockets.keys()) {
     emitToPlayer(lobby, visibleId, 'game:newRound', roundStateFor(lobby, visibleId));
   }
@@ -1140,6 +1215,7 @@ function buildFinalResults(lobby) {
 // only waits on players who have gone away.
 function sweepLobby(lobby, now = Date.now()) {
   let changed = false;
+  const anyoneConnected = humanPlayers(lobby).some(p => lobby.sockets.has(p.visibleId));
 
   for (const p of Array.from(lobby.players.values())) {
     if (p.isBot) continue;
@@ -1148,7 +1224,7 @@ function sweepLobby(lobby, now = Date.now()) {
       p.lastLabel = label;
       changed = true;
     }
-    if (lobby.status !== 'playing' && p.disconnectedAt && !lobby.sockets.has(p.visibleId)
+    if (anyoneConnected && lobby.status !== 'playing' && p.disconnectedAt && !lobby.sockets.has(p.visibleId)
       && now - p.disconnectedAt > IDLE_REMOVE_MS) {
       removePlayer(lobby, p.visibleId, 'offline too long');
       if (!lobbies.has(lobby.code)) return;
@@ -1167,7 +1243,6 @@ function sweepLobby(lobby, now = Date.now()) {
 
   if (lobby.status === 'playing' && lobby.roundNumber > 0 && !lobby.revealed) maybeEndRound(lobby);
 
-  const anyoneConnected = humanPlayers(lobby).some(p => lobby.sockets.has(p.visibleId));
   if (anyoneConnected) {
     lobby.emptySince = null;
   } else {
@@ -1388,11 +1463,10 @@ function scheduleBotSubmission(lobby, botPlayer) {
       return;
     }
 
-    const maxAttempts = Number.isFinite(botPlayer.botRetries) ? botPlayer.botRetries : BOT_MAX_ATTEMPTS;
     const rejectedWords = []; // fed back so a retry avoids the same dead ends
     let attempts = 0;
 
-    while (attempts < maxAttempts) {
+    while (attempts < BOT_MAX_ATTEMPTS) {
       attempts++;
 
       // Never outlive the round. Other players submitting can halve the timer
@@ -1474,6 +1548,11 @@ app.get('/api/lobby/:code', (req, res) => {
     playerCount: lobby.players.size,
     roundNumber: lobby.roundNumber,
     totalRounds: lobby.settings.totalRounds,
+    // Seats whose owner is disconnected, so someone coming back in a different
+    // browser (a chat app's built-in one, another phone) can pick theirs up.
+    awayPlayers: humanPlayers(lobby)
+      .filter(p => !lobby.sockets.has(p.visibleId))
+      .map(p => ({ visibleId: p.visibleId, name: p.name, colorIndex: p.colorIndex, totalPoints: p.totalPoints })),
   });
 });
 
@@ -1580,8 +1659,32 @@ function onPlayer(socket, event, { hostOnly = false } = {}, handler) {
   });
 }
 
+// Register an event that works without a seat. Payloads come from the network,
+// so nothing about them is trusted: an uncaught error in a handler would take
+// down the server, and every game on it.
+function onAny(socket, event, handler) {
+  socket.on(event, (data, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      handler(data && typeof data === 'object' ? data : {}, reply);
+    } catch (err) {
+      console.error(`Handler ${event} failed:`, err);
+      reply({ ok: false, message: 'Something went wrong' });
+    }
+  });
+}
+
 // Attach a socket to a player's seat, replacing any older connection.
 function seatSocket(socket, lobby, player) {
+  // Leave the seat this connection had before, if any, or that game would
+  // think the player is still there.
+  const { lobby: oldLobby, player: oldPlayer } = socketContext(socket);
+  if (oldPlayer && oldPlayer !== player) {
+    oldLobby.sockets.delete(oldPlayer.visibleId);
+    oldPlayer.disconnectedAt = Date.now();
+    broadcastPlayerList(oldLobby);
+  }
+
   const previous = lobby.sockets.get(player.visibleId);
   if (previous && previous !== socket.id) {
     const old = io.sockets.sockets.get(previous);
@@ -1600,7 +1703,11 @@ function seatSocket(socket, lobby, player) {
 io.on('connection', (socket) => {
   console.log('Client connected:', socket.id);
 
-  socket.on('lobby:create', (data = {}) => {
+  // Lets a page that isn't in a game tell a live connection from a dead one.
+  onAny(socket, 'conn:check', (data, reply) => reply({ ok: true }));
+
+  onAny(socket, 'lobby:create', (data, reply) => {
+    reply({ ok: true });
     const name = cleanName(data.name, 'Host');
     const { lobby, hostId } = createLobby(null, name);
     seatSocket(socket, lobby, lobby.players.get(hostId));
@@ -1610,7 +1717,9 @@ io.on('connection', (socket) => {
 
   // Join a lobby, or come back to a seat (after a reload, a dropped
   // connection, or the phone waking up). Always answers with a snapshot.
-  socket.on('lobby:join', (data = {}) => {
+  // The ack only says the request arrived; the answer is a snapshot or an error.
+  onAny(socket, 'lobby:join', (data, reply) => {
+    reply({ ok: true });
     const code = String(data.code || '').toUpperCase().trim();
     const lobby = lobbies.get(code);
     if (!lobby) {
@@ -1625,6 +1734,14 @@ io.on('connection', (socket) => {
 
     const existing = data.existingId ? lobby.players.get(data.existingId) : null;
     if (existing && !existing.isBot && data.token && data.token === existing.token) {
+      // A tab reconnecting in the background mustn't take the game from the tab
+      // or phone being played on. (If the seat is still held by this same tab's
+      // previous connection, it's simply coming back.)
+      const holder = lobby.sockets.get(existing.visibleId);
+      if (data.background && holder && holder !== socket.id && holder !== data.previousSocket) {
+        socket.emit('session:replaced');
+        return;
+      }
       const wasAway = !lobby.sockets.has(existing.visibleId);
       seatSocket(socket, lobby, existing);
       if (data.name && wasAway) {
@@ -1637,9 +1754,40 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // Taking back a seat from another browser, which doesn't have its token.
+    // Only while nobody is connected to it. The new token retires the old
+    // browser's, so the two can't fight over the seat.
+    if (data.claimId) {
+      const seat = lobby.players.get(data.claimId);
+      if (seat && !seat.isBot && !lobby.sockets.has(seat.visibleId)) {
+        seat.token = crypto.randomBytes(16).toString('hex');
+        seatSocket(socket, lobby, seat);
+        console.log(`${seat.name} picked up their seat in lobby ${code} from another browser`);
+        sendSnapshot(socket, lobby, seat.visibleId);
+        broadcastPlayerList(lobby);
+      } else {
+        socket.emit('lobby:error', { code: 'SEAT_TAKEN', lobbyCode: code, message: 'That player is already back in the game.' });
+      }
+      return;
+    }
+
+    if (data.rejoinOnly && existing && !existing.isBot) {
+      socket.emit('lobby:error', { code: 'SEAT_MOVED', lobbyCode: code, message: `${existing.name} is now playing from another browser.` });
+      return;
+    }
     if (data.rejoinOnly) {
       // An automatic rejoin whose seat is gone: let the client decide.
       socket.emit('lobby:error', { code: 'SEAT_GONE', lobbyCode: code, message: 'Your spot in this game is gone. Join again?' });
+      return;
+    }
+
+    // The same join sent twice, because the first answer got lost: one player.
+    const joinKey = typeof data.joinKey === 'string' && data.joinKey.length >= 16 ? data.joinKey : null;
+    const repeat = joinKey && humanPlayers(lobby).find(p => p.joinKey === joinKey);
+    if (repeat) {
+      seatSocket(socket, lobby, repeat);
+      sendSnapshot(socket, lobby, repeat.visibleId);
+      broadcastPlayerList(lobby);
       return;
     }
 
@@ -1650,6 +1798,7 @@ io.on('connection', (socket) => {
 
     const name = uniqueName(lobby, cleanName(data.name, `Player ${lobby.players.size + 1}`));
     const player = createPlayer(lobby, { name });
+    player.joinKey = joinKey;
     seatSocket(socket, lobby, player);
     // Joining mid-game: play from the current round with zero points.
     if (lobby.status === 'playing' && lobby.roundNumber > 0 && !lobby.revealed) dealPlayer(lobby, player);
@@ -1662,8 +1811,7 @@ io.on('connection', (socket) => {
 
   // Client asks for a fresh snapshot (e.g. the phone woke up). The ack lets it
   // tell a live connection from one that only looks connected.
-  socket.on('lobby:sync', (data, ack) => {
-    const reply = typeof ack === 'function' ? ack : () => {};
+  onAny(socket, 'lobby:sync', (data, reply) => {
     const { lobby, player } = socketContext(socket);
     if (!lobby) {
       reply({ ok: false });
@@ -1674,13 +1822,29 @@ io.on('connection', (socket) => {
     reply({ ok: true });
   });
 
-  onPlayer(socket, 'lobby:leave', {}, ({ lobby, player, reply }) => {
-    socket.data = {};
+  // Usually sent from the seat itself. If the connection was down when they
+  // pressed Leave, it comes later from an unseated socket, with the token.
+  onAny(socket, 'lobby:leave', (data, reply) => {
+    let { lobby, player } = socketContext(socket);
+    if (data.code) {
+      lobby = lobbies.get(String(data.code)) || null;
+      player = lobby?.players.get(data.existingId);
+      if (!player || player.isBot || player.token !== data.token) return reply({ ok: true }); // already gone
+    }
+    if (!player) return reply({ ok: true });
+    if (socketContext(socket).player === player) socket.data = {};
     lobby.sockets.delete(player.visibleId);
     const name = player.name;
     removePlayer(lobby, player.visibleId, 'left');
     if (lobbies.has(lobby.code)) notifyLobby(lobby, `${name} left`);
     reply({ ok: true });
+  });
+
+  onPlayer(socket, 'lobby:rename', {}, ({ lobby, player, data, reply }) => {
+    if (lobby.status !== 'waiting') return reply({ ok: false, message: 'Names can be changed between games' });
+    player.name = uniqueName(lobby, cleanName(data.name, player.name), player.visibleId);
+    broadcastPlayerList(lobby);
+    reply({ ok: true, name: player.name });
   });
 
   onPlayer(socket, 'lobby:kick', { hostOnly: true }, ({ lobby, player, data, reply }) => {
@@ -1732,9 +1896,7 @@ io.on('connection', (socket) => {
       ? `🤖 ${availableNames[Math.floor(Math.random() * availableNames.length)]} ${level.emoji}`
       : `🤖 Bot ${usedNames.length + 1} ${level.emoji}`;
 
-    // Attempts per round; see BOT_MAX_ATTEMPTS.
-    const retries = Number.isFinite(Number(data.retries)) ? Number(data.retries) : BOT_MAX_ATTEMPTS;
-    const bot = createPlayer(lobby, { name: botName, isBot: true, botLevel: level.level, botRetries: retries });
+    const bot = createPlayer(lobby, { name: botName, isBot: true, botLevel: level.level });
     console.log(`[AI] Added AI player ${bot.visibleId} (level ${level.level} ${level.name}, ${level.model}) to lobby ${lobby.code}`);
     broadcastPlayerList(lobby);
     reply({ ok: true });
@@ -1777,7 +1939,17 @@ io.on('connection', (socket) => {
     if (lobby.roundNumber >= lobby.settings.totalRounds) return reply({ ok: false });
     // Ignore a stale double-tap from the previous results screen.
     if (data.fromRound && Number(data.fromRound) !== lobby.roundNumber) return reply({ ok: false });
-    startNewRound(lobby);
+    moveOn(lobby);
+    reply({ ok: true });
+  });
+
+  // "I've seen the results": see updateAutoNext.
+  onPlayer(socket, 'player:ready', {}, ({ lobby, player, data, reply }) => {
+    if (lobby.status !== 'playing' || !lobby.revealed) return reply({ ok: false });
+    if (data.roundId && Number(data.roundId) !== lobby.roundId) return reply({ ok: false });
+    if (data.ready === false) lobby.ready.delete(player.visibleId);
+    else lobby.ready.add(player.visibleId);
+    broadcastPlayerList(lobby);
     reply({ ok: true });
   });
 
@@ -1797,9 +1969,9 @@ io.on('connection', (socket) => {
 
   // The word a player is building but hasn't submitted yet, so it can still
   // count if time runs out. Fire-and-forget; validated only at the buzzer.
-  socket.on('player:draft', (data) => {
+  onAny(socket, 'player:draft', (data) => {
     const { lobby, player } = socketContext(socket);
-    if (!lobby || !data || typeof data !== 'object') return;
+    if (!lobby) return;
     if (lobby.status !== 'playing' || lobby.revealed || Number(data.roundId) !== lobby.roundId) return;
     const tileIds = Array.isArray(data.tileIds) ? data.tileIds.slice(0, 8).filter(id => typeof id === 'string' && id.length < 16) : [];
     if (tileIds.length >= 2) lobby.playerDrafts.set(player.visibleId, tileIds);
@@ -1819,6 +1991,8 @@ io.on('connection', (socket) => {
     for (let tries = 0; newDie.letter === oldLetter && tries < 10; tries++) newDie = drawLetter(lobby);
     player.dice[dieIndex] = newDie;
     player.hasRerolled = true;
+    // The word being spelled used the old letter there: don't count it as is.
+    if (lobby.playerDrafts.get(player.visibleId)?.includes(`player-${dieIndex}`)) lobby.playerDrafts.delete(player.visibleId);
     updateBestWord(lobby, player);
     console.log(`${player.name} re-rolled die ${dieIndex}: ${oldLetter} → ${newDie.letter}`);
     reply({ ok: true, dieIndex, newDie: { letter: newDie.letter, points: newDie.points } });
@@ -1826,11 +2000,7 @@ io.on('connection', (socket) => {
 
   onPlayer(socket, 'game:viewFinalResults', { hostOnly: true }, ({ lobby, reply }) => {
     if (lobby.status !== 'playing' || !lobby.revealed || lobby.roundNumber < lobby.settings.totalRounds) return reply({ ok: false });
-    lobby.status = 'finished';
-    lobby.finalResults = buildFinalResults(lobby);
-    broadcastToLobby(lobby, 'game:finalResults', lobby.finalResults);
-    broadcastPlayerList(lobby);
-    console.log(`Game finished in lobby ${lobby.code}. Winner: ${lobby.finalResults.winners.map(w => w.name).join(' & ')}`);
+    moveOn(lobby);
     reply({ ok: true });
   });
 
@@ -1893,6 +2063,11 @@ if (require.main === module) {
     console.log(`🎮 Play:     http://${getLocalIP()}:${PORT}`);
     console.log(`⏰ Started:  ${new Date().toISOString()}`);
     console.log('Note: Lobbies are stored in memory. Server restart = lobbies lost.\n');
+    // Slow on a small instance, so done now rather than before listening.
+    setImmediate(() => {
+      Words.warmUp();
+      dictionaryFile.br().catch(() => {}); // the route reports failures
+    });
   });
 }
 
