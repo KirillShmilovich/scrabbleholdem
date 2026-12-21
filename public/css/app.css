@@ -763,7 +763,7 @@ p { margin: 0; }
 
 .actionbar-round { flex-direction: row; padding-top: 8px; }
 #submitBtn { padding: 0 10px; white-space: nowrap; overflow: hidden; }
-@media (max-width: 599px) { #submitBtn.is-long { font-size: 15px; } }
+@media (max-width: 599px) { #submitBtn.is-long { font-size: 14px; } }
 #submitBtn.is-locked, #readyBtn.is-locked { background: rgba(74, 222, 128, 0.18); color: var(--ok); box-shadow: none; opacity: 1; border: 1px solid rgba(74, 222, 128, 0.4); }
 
 @media (max-width: 360px) {
