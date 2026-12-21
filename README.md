@@ -1,15 +1,15 @@
 # Scrabble Hold'em
 
-A local multiplayer word game combining Scrabble-style letter scoring with Texas Hold'em-inspired shared dice. Players join from their phones and compete to form the highest-scoring words.
+A party word game for phones that combines Scrabble-style letter scoring with Texas Hold'em-style shared cards. Everyone plays on their own phone and tries to spell the highest-scoring word.
 
 ## How It Works
 
-1. **Host creates a lobby** and gets a 4-character code
-2. **Players join** by entering the code on their phones
-3. Each round, everyone sees **5 shared community dice** plus their own **3 private dice**
-4. **Form the best word** using any combination of community + personal letters
-5. **Placement scoring**: 1st place = 3 pts, 2nd = 2 pts, 3rd = 1 pt
-6. After all rounds, highest total points wins
+1. **The host creates a game** and gets a 4-character code, a share link and a QR code
+2. **Players join** from the link, the QR code or by typing the code
+3. Each round, everyone sees **5 shared table letters** plus their own **3 private letters**
+4. **Spell the best word** with any of them; it must use at least one of your own letters
+5. **Placement points**: with N players, 1st earns N, 2nd N−1, and so on (ties share the average). No word, no points
+6. After the last round, the most points wins
 
 ## Quick Start
 
@@ -18,13 +18,13 @@ npm install
 npm start
 ```
 
-Open the URL shown in terminal on all devices. One person creates a lobby, others join with the code.
+Open the URL shown in the terminal on every phone. One person creates a game; the others join with the code or link.
 
 ## Game Flow
 
 1. **Lobby**: Host configures rounds (3-20) and timer, optionally adds AI players (five levels, Rookie to Master), then starts
-2. **Round**: Timer counts down. First submission halves remaining time. All submitted = round ends early
-3. **Results**: See everyone's words and scores, plus an AI-generated fun fact connecting the words
+2. **Round**: The timer counts down. Each player's first word halves the remaining time (bots don't). Words can be changed until time's up, and a valid word you've spelled but not submitted counts at the buzzer. Once everyone has a word in, the round ends early
+3. **Results**: Everyone's words and scores, the best word each player could have made, definitions, and an AI-generated fun fact and picture about the round's words
 4. **Repeat** until all rounds complete, then view final standings
 
 ## Modifiers
@@ -48,14 +48,53 @@ Each round, one community die gets a random modifier:
 ## Tech Stack
 
 - **Backend**: Node.js + Express + Socket.IO
-- **Frontend**: Vanilla HTML/CSS/JS
-- **Real-time sync**: WebSockets
+- **Frontend**: Vanilla HTML/CSS/JS, no build step
 - **AI**: OpenRouter for everything — bot players, fun facts, word definitions, images
+
+| File | What it does |
+|------|--------------|
+| `server.js` | Lobbies, rounds, bots, sockets and HTTP routes |
+| `lib/words.js` | Dictionary, best-word search, server-side validation and scoring |
+| `lib/llm.js` | OpenRouter calls: fun facts, images, definitions |
+| `public/js/scoring.js` | The scoring rules, shared by the server and the browser |
+| `public/js/app.js` | The game client |
+| `public/css/app.css` | Styles |
+| `public/player.html` | The page (served at `/` and `/play/CODE`) |
+
+## Connections and reconnecting
+
+Phones drop connections all the time: the screen locks, someone switches apps,
+Wi-Fi hands over to mobile data. The game is built so this never needs a manual
+reload:
+
+- **The server owns the game.** Whenever a phone connects, comes back to the
+  foreground or comes back online, it asks for a snapshot (`lobby:sync`) and
+  redraws the right screen from it: lobby, round (with its letters, timer and any
+  word already submitted), results or final standings.
+- **Seats are kept for the whole game.** A player who drops out is shown as
+  reconnecting, then away; their score is kept and they can rejoin at any time.
+  Away players don't hold up the round. Each seat has a secret token, so nobody
+  can take over someone else's seat. Players are only removed after 3 minutes
+  away while the game is *not* running.
+- **The host role moves** to another player if the host is gone for 20s during a
+  game (60s in the lobby), so a game never gets stuck.
+- **A stale connection can't unseat a player.** On phones, the old connection
+  often times out seconds after the new one has joined; only the current
+  connection counts.
+- **Opening the game in a second tab** moves the seat there and tells the
+  first tab, which can take it back.
+- The screen is kept awake during a game (Wake Lock API), and every action has
+  an acknowledgement with a timeout, so a dead connection is noticed within
+  seconds and replaced.
+
+Lobbies live in memory, so a server restart or deploy ends running games.
+Players are warned when it happens and land back on the start screen with
+their name kept.
 
 ## AI Models
 
 All LLM calls go through OpenRouter. Flavour text and image defaults live in
-`LLM_CONFIG` in `server.js` and can be overridden without editing code:
+`LLM_CONFIG` in `lib/llm.js` and can be overridden without editing code:
 
 | Slot | Env var | Default | Used for |
 |------|---------|---------|----------|
@@ -89,8 +128,9 @@ It is served by many third-party hosts, so the odd call can be slower.
 
 Recraft v4.1 Flash makes an image in ~1.4s for $0.007, against ~3.2s and $0.014
 for `black-forest-labs/flux.2-klein-4b`, which follows prompts slightly more
-closely. Recraft's WebP images are ~1.2 MB (Flux's JPEGs ~350 KB) and are sent
-to every player, so on slow mobile data Flux can arrive first.
+closely. Recraft returns ~1.2 MB images; the server re-encodes them to 768px
+WebP (typically 100-250 KB, with `sharp`) and players load them by URL from
+`/api/images/:id`, so the live connection never carries image data.
 
 **Bot difficulty is the model, not the prompt.** Every level sends the identical
 prompt (`BOT_SYSTEM_PROMPT`). The bot asks for five ranked candidate words and
@@ -116,12 +156,19 @@ Uses **NWL2023** (North American Scrabble Players Association Word List) with ~1
 curl -sL "https://raw.githubusercontent.com/scrabblewords/scrabblewords/main/words/North-American/NWL2023.txt" | awk '{print $1}' > data/words.txt
 ```
 
+The browser downloads the word list once (pre-compressed with Brotli, ~600 KB)
+to show "valid word" while you build; the server re-checks every word.
+
+Bots never play, and results never suggest, a short list of slurs and crude
+words (`isBlocked` in `lib/words.js`). Players can still play any word in the
+list.
+
 ## Environment Variables
 
 ```
 PORT                   # Server port (default: 3000)
 OPENROUTER_API_KEY     # Required. Bots, fun facts, definitions, and images all
-                       # go through OpenRouter (see LLM_CONFIG in server.js)
+                       # go through OpenRouter (see LLM_CONFIG in lib/llm.js)
 ```
 
 ## Remote Play

@@ -1,20 +1,21 @@
 {
   "name": "scrabble-holdem",
   "version": "1.0.0",
-  "description": "Scrabble Texas Hold'em - A letter dice game combining Scrabble scoring with Hold'em mechanics",
+  "description": "Scrabble Hold'em: a party word game for phones, mixing Scrabble scoring with Hold'em-style shared letters",
   "main": "server.js",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js"
   },
   "dependencies": {
+    "compression": "^1.8.2",
     "dotenv": "^17.2.3",
     "express": "^4.18.2",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
     "socket.io": "^4.7.2"
   }
 }
-
-
-
-
-
