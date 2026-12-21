@@ -23,7 +23,7 @@ Open the URL shown in the terminal on every phone. One person creates a game; th
 ## Game Flow
 
 1. **Lobby**: Host configures rounds (3-20) and timer, optionally adds AI players (five levels, Rookie to Master), then starts
-2. **Round**: Tap letters to spell; drag them in the word to reorder, tap one to put it back, hold ⌫ to clear, or shuffle the letters for a fresh look. A keyboard works too. The timer counts down. Each player's first word halves the remaining time (bots don't). Words can be changed until time's up, and a valid word you've spelled but not submitted counts at the buzzer. Once everyone has a word in, the round ends early
+2. **Round**: Tap letters to spell; drag them in the word to reorder, tap one to put it back, Clear to start over, or shuffle the letters for a fresh look. A keyboard works too. The timer counts down. Each player's first word halves the remaining time (bots don't). Words can be changed until time's up, and a valid word you've spelled but not submitted counts at the buzzer. Once everyone has a word in, the round ends early
 3. **Results**: Words are revealed from last place to first (tap to skip), with scores, the best word each player could have made, definitions, and an AI-generated fun fact and picture about the round's words. The host starts the next round whenever they like; if all the other players tap Ready, it starts by itself 10 seconds later
 4. **Repeat** until all rounds complete, then see the podium and final standings
 

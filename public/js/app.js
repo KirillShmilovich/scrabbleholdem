@@ -1218,15 +1218,17 @@
       btn.textContent = state.retry ? 'Reconnecting…' : 'Submitting…';
     } else if (sameAsSubmitted) {
       btn.disabled = true;
-      btn.textContent = `✓ Locked in · ${submission.score} pts`;
+      btn.textContent = `✓ Locked in · ${submission.score}`;
     } else if (tiles.length >= 2 && usesOwn && valid) {
       btn.disabled = false;
-      btn.textContent = `${submission ? 'Change to' : 'Submit'} ${word} · ${scored.score}`;
+      btn.textContent = `${submission ? 'Change to' : 'Submit'} ${word}`;
     } else {
       btn.disabled = true;
       btn.textContent = submission ? `Locked in: ${submission.word} · ${submission.score}` : 'Submit word';
     }
+    btn.classList.toggle('is-long', btn.textContent.length > 16);
     $('backspaceBtn').disabled = !tiles.length;
+    $('clearBtn').disabled = !tiles.length;
     syncDraft();
   }
 
@@ -1294,9 +1296,9 @@
     renderWord();
   }
 
-  // Clicking a tile with a mouse shouldn't focus it, or Enter would press it
+  // Clicking these with a mouse shouldn't focus them, or Enter would press them
   // again instead of submitting.
-  for (const id of ['communityRack', 'ownRack', 'tray']) $(id).addEventListener('mousedown', e => e.preventDefault());
+  for (const id of ['communityRack', 'ownRack', 'tray', 'shuffleBtn', 'rerollBtn', 'clearBtn', 'backspaceBtn']) $(id).addEventListener('mousedown', e => e.preventDefault());
 
   onPress($('communityRack'), '.tile', (el) => { if (!state.rerollMode) toggleTile(el.dataset.tile); });
   onPress($('ownRack'), '.tile', (el) => {
@@ -1352,7 +1354,9 @@
     if (el && e.detail === 0) removeAt(state.selection.indexOf(el.dataset.tile));
   });
 
-  // Backspace takes off one letter; keep holding to clear the word.
+  $('clearBtn').addEventListener('click', clearWord);
+
+  // Backspace takes off one letter; holding it clears the word too.
   let holdTimer = null;
   onPress($('backspaceBtn').parentElement, '#backspaceBtn', (el, e) => {
     removeAt(state.selection.length - 1);

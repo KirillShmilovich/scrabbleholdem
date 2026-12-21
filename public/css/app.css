@@ -242,6 +242,7 @@ p { margin: 0; }
 .btn-block { width: 100%; }
 .btn-sm { min-height: 40px; padding: 0 14px; font-size: 14px; border-radius: 12px; box-shadow: 0 3px 0 var(--edge); }
 .btn-icon { width: 60px; padding: 0; font-size: 22px; }
+.btn-clear { flex: none; padding: 0 14px; font-size: 16px; }
 .btn-grow { flex: 1; min-width: 0; }
 
 .icon-btn {
@@ -761,12 +762,18 @@ p { margin: 0; }
 .mod-status.idle { color: var(--faint); font-weight: 500; }
 
 .actionbar-round { flex-direction: row; padding-top: 8px; }
-#submitBtn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#submitBtn { padding: 0 10px; white-space: nowrap; overflow: hidden; }
+@media (max-width: 599px) { #submitBtn.is-long { font-size: 15px; } }
 #submitBtn.is-locked, #readyBtn.is-locked { background: rgba(74, 222, 128, 0.18); color: var(--ok); box-shadow: none; opacity: 1; border: 1px solid rgba(74, 222, 128, 0.4); }
 
 @media (max-width: 360px) {
   .rack-label { font-size: 11px; letter-spacing: 0.04em; white-space: nowrap; }
   .wide-only { display: none; }
+  .actionbar-round { gap: 6px; }
+  .actionbar-round .btn-icon { width: 48px; }
+  .btn-clear { padding: 0 10px; font-size: 15px; }
+  #submitBtn { padding: 0 6px; font-size: 15px; }
+  #submitBtn.is-long { font-size: 12px; }
 }
 @media (min-width: 600px) {
   .round-main { justify-content: safe center; }
